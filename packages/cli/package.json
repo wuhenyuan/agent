@@ -1,0 +1,13 @@
+{
+  "name": "@agent-platform/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.ts",
+  "dependencies": {
+    "@agent-platform/adapters-node": "*",
+    "@agent-platform/capability-mesh": "*",
+    "@agent-platform/contracts": "*",
+    "@agent-platform/platform": "*"
+  }
+}

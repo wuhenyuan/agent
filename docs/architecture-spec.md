@@ -545,9 +545,9 @@ Port 接口定义在契约层；Adapter 在组合根装配注入。
 | Port | 契约要点 | V1 Adapter | 领域使用方式 |
 |---|---|---|---|
 | **LLM（ModelPort）** | §6.4 | Anthropic / OpenAI SDK 封装（V1 先接一个，接口不变） | 仅 Agent Runtime 使用 |
-| **Storage** | run/node/event/fact/annotation 的持久化与查询 | better-sqlite3 | 仅内核使用；领域经 ctx.storage 访问运行级空间 |
+| **Storage** | run/node/event/fact/annotation 的持久化与查询 | node:sqlite（Node 内置 SQLite，零原生依赖） | 仅内核使用；领域经 ctx.storage 访问运行级空间 |
 | **Filesystem** | 范围化文件访问：根目录钉死、glob 白名单、路径规范化防逃逸、每次 open 过 Policy | 本地 fs 实现 | 领域经 ctx.fs |
-| **Worker** | 受限并发执行（worker_threads），CPU 密集隔离 | Node worker_threads | 平台按 Binding 自动派发 |
+| **Worker** | 受限并发执行、CPU 密集隔离（独立进程，满足 D17） | V1：node 子进程承载 tsx 入口，与 Python/Cli 共用 §7.1 进程传输与信封协议 | 平台按 Binding 自动派发 |
 | **Python** | 子进程 + stdio JSON-RPC，信封协议见 §7.1（形态对齐 MCP） | spawn python | 领域以 Binding 声明，见下 |
 | **WASM** | 进程内模块加载（worker 隔离） | manifold-3d（emsdk 构建） | 同上 |
 | **Native** | 子进程 CLI 约定：输入文件 + `--report` JSON 输出（沿用 @pip/cli 已有模式） | spawn + 临时目录 | 同上 |
@@ -720,8 +720,8 @@ Context Manager 的职能在 V1 并入 CapabilityContext 与 Workflow 执行上�
 |---|---|---|
 | 内核语言 | TypeScript 5.x / Node.js 22 LTS | ① 架构已将 Python 列为 Port，内核必然非 Python；② agent 基建业界双栈一等公民（MCP、厂商 SDK、LangGraph.js/Mastra 形态趋同），TS 无对齐损失；③ WASM 主路径（manifold-3d + emsdk）已在 JS 侧验证，可进程内/worker 直挂；④ 内核是 I/O 编排，不做几何计算，语言性能无关，类型安全优先；⑤ 入口 Desktop/CLI/API 一栈到底 |
 | 执行模型 | 主进程调度控制 + worker_threads / 子进程承载计算 | 计算密集不阻塞事件循环（D17）；仅 cheap 允许 inprocess |
-| Schema | zod（实现层），wire format 为标准 JSON Schema | 契约语言中立（§5.3）；校验 LLM 结构化输出同一条链路 |
-| 持久化 | better-sqlite3（SQLite） | 嵌入式单文件、零服务、内网友好；事件追加写 + 快照恢复（D12）；淘汰：裸 JSON 文件（查询/并发弱）、Postgres（V1 不引入服务依赖） |
+| Schema 校验 | 内核内置最小 JSON Schema 校验器（type/properties/required/items/enum/anyOf 子集），不引入 zod/ajv | wire contract 本就是标准 JSON Schema（§5.3）；零依赖、离线友好 |
+| 持久化 | SQLite（Node 24 内置 node:sqlite，零原生依赖） | 嵌入式单文件、零服务、离线零安装风险；事件追加写 + 快照恢复（D12）；淘汰：裸 JSON 文件（查询/并发弱）、better-sqlite3（原生构建风险）、Postgres（V1 不引入服务依赖） |
 | LLM Adapter | @anthropic-ai/sdk（或 openai，V1 先接一个） | ModelPort 之后可换 |
 | 测试 | vitest | 与既有 TS 项目一致 |
 | 仓库形态 | npm workspaces monorepo：`contracts` / `platform`（内核） / `adapters-*` / `capability-mesh` / `cli` | 依赖规则由包依赖结构强制（§5） |
