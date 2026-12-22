@@ -55,7 +55,9 @@ export const meshManifoldImportTestDescriptor: CapabilityDescriptor = {
       imported: { enum: [true] },
       triangleCountOut: { type: "number", minimum: 0 },
       volume: { type: "number" },
-      genus: { type: "number", minimum: 0 },
+      // 不设 minimum：退化/病态网格上 manifold-3d 可能返回负 genus（χ<0），
+      // 库如实报告的值必须能通过契约（真实模型实测教训：genus=-9 被旧约束误拒）
+      genus: { type: "number" },
     },
     required: ["imported", "triangleCountOut"],
     additionalProperties: false,
