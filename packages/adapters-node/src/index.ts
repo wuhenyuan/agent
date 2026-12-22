@@ -22,4 +22,9 @@ export {
   type FakeModelResponse,
   type FakeModelScript,
 } from "./model-fake.js";
+export {
+  AnthropicModelPort,
+  resolveAnthropicOptions,
+  type AnthropicModelPortOptions,
+} from "./model-anthropic.js";
 export { JsonlObservabilitySink, type JsonlSinkOptions } from "./sink-jsonl.js";

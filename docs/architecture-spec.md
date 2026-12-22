@@ -726,7 +726,7 @@ Context Manager 的职能在 V1 并入 CapabilityContext 与 Workflow 执行上�
 | 执行模型 | 主进程调度控制 + worker_threads / 子进程承载计算 | 计算密集不阻塞事件循环（D17）；仅 cheap 允许 inprocess |
 | Schema 校验 | 内核内置最小 JSON Schema 校验器（type/properties/required/items/enum/anyOf 子集），不引入 zod/ajv | wire contract 本就是标准 JSON Schema（§5.3）；零依赖、离线友好 |
 | 持久化 | SQLite（Node 24 内置 node:sqlite，零原生依赖） | 嵌入式单文件、零服务、离线零安装风险；事件追加写 + 快照恢复（D12）；淘汰：裸 JSON 文件（查询/并发弱）、better-sqlite3（原生构建风险）、Postgres（V1 不引入服务依赖） |
-| LLM Adapter | @anthropic-ai/sdk（或 openai，V1 先接一个） | ModelPort 之后可换 |
+| LLM Adapter | Anthropic Messages API 直连（Node 内置 fetch，零新增依赖）；鉴权与网关口径对齐 Claude Code 环境变量（ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY）；结构化输出用强制工具调用法，模型未调工具 → invalid_output 进内核修复轮；思考型模型需留足 maxTokens 与 AgentNode 超时 | ModelPort 之后可换；已实测内网网关（Anthropic 兼容代理，背后路由任意模型——D8 无感切换）。V1 已接：`--model anthropic`（interpret 层实测通过；弱模型对严格工具调用不服从时按 §8.3 降级矩阵优雅退出） |
 | 测试 | vitest | 与既有 TS 项目一致 |
 | 仓库形态 | npm workspaces monorepo：`contracts` / `platform`（内核） / `adapters-*` / `capability-mesh` / `cli` | 依赖规则由包依赖结构强制（§5） |
 | Python 能力接入 | 子进程 stdio JSON-RPC，零新增重依赖 | meshfix 现有代码直接复用；帧协议对齐 MCP 形态 |

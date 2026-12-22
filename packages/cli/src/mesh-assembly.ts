@@ -29,6 +29,13 @@ export function applyScanRoot(def: WorkflowDefinition, modelsDir: string): void 
   scan.input = { type: "literal", value: { root: modelsDir } };
 }
 
+/** workflow 是数据：覆写全部 AgentNode 的 modelRef（D8 可替换性——fake ↔ anthropic 切换点） */
+export function applyModelRef(def: WorkflowDefinition, modelRef: string): void {
+  for (const node of Object.values(def.nodes)) {
+    if (node.kind === "agent") node.modelRef = modelRef;
+  }
+}
+
 function summarize(
   node: string,
   status: string,

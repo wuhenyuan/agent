@@ -1,0 +1,184 @@
+/**
+ * AnthropicModelPort 单元测试（注入假 fetch，全离线）。
+ * 覆盖：请求映射（system/tools/强制工具/鉴权头）、结构化输出解析、invalid_output 映射、
+ * HTTP/网络/超时失败映射、usage 与 modelId 透传。
+ */
+import { describe, expect, it } from "vitest";
+import { ModelPortError } from "@agent-platform/contracts";
+import {
+  AnthropicModelPort,
+  resolveAnthropicOptions,
+} from "./model-anthropic.js";
+
+const SCHEMA = {
+  type: "object",
+  properties: { summary: { type: "string" } },
+  required: ["summary"],
+  additionalProperties: false,
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function capturedFetch(status = 200, body?: unknown): {
+  fetchImpl: typeof fetch;
+  calls: Array<{ url: string; init: RequestInit }>;
+} {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    if (body !== undefined) return jsonResponse(body, status);
+    return jsonResponse({
+      model: "claude-sonnet-5-5",
+      content: [{ type: "text", text: "hello" }],
+      usage: { input_tokens: 11, output_tokens: 7 },
+      stop_reason: "end_turn",
+    });
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+describe("resolveAnthropicOptions", () => {
+  it("环境变量作缺省、显式参数优先、baseUrl 无 scheme 时补 https", () => {
+    const r1 = resolveAnthropicOptions(
+      {},
+      { ANTHROPIC_BASE_URL: "claude.jlcops.com", ANTHROPIC_AUTH_TOKEN: "t" },
+    );
+    expect(r1.baseUrl).toBe("https://claude.jlcops.com");
+    expect(r1.authToken).toBe("t");
+    const r2 = resolveAnthropicOptions(
+      { baseUrl: "https://x.example", authToken: "a", apiKey: "b" },
+      { ANTHROPIC_AUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" },
+    );
+    expect(r2.authToken).toBe("a"); // 显式参数优先
+    expect(r2.apiKey).toBe("b");
+  });
+});
+
+describe("AnthropicModelPort", () => {
+  it("文本调用：请求映射正确，content/usage/modelId 透传，鉴权头为 Bearer", async () => {
+    const { fetchImpl, calls } = capturedFetch();
+    const port = new AnthropicModelPort({
+      baseUrl: "gw.example.com",
+      authToken: "tok",
+      model: "claude-sonnet-5-5",
+      fetchImpl,
+    });
+    const res = await port.generate({
+      messages: [{ role: "user", content: "你好" }],
+      systemPrompt: "你是评测助手",
+      timeoutMs: 5000,
+    });
+    const init = calls[0]?.init as { headers: Record<string, string>; body: string };
+    expect(calls[0]?.url).toBe("https://gw.example.com/v1/messages");
+    expect(init.headers["authorization"]).toBe("Bearer tok");
+    expect(init.headers["anthropic-version"]).toBe("2023-06-01");
+    const body = JSON.parse(init.body) as Record<string, unknown>;
+    expect(body["model"]).toBe("claude-sonnet-5-5");
+    expect(body["system"]).toBe("你是评测助手");
+    expect(body["messages"]).toEqual([{ role: "user", content: "你好" }]);
+    expect(res.content).toBe("hello");
+    expect(res.usage).toEqual({ inputTokens: 11, outputTokens: 7 });
+    expect(res.modelId).toBe("claude-sonnet-5-5");
+    expect(res.stopReason).toBe("end_turn");
+  });
+
+  it("结构化输出：合成强制工具 + tool_choice 锁定，tool_use.input 作为 structuredOutput", async () => {
+    const body = {
+      model: "m",
+      content: [
+        { type: "tool_use", name: "structured_output", input: { summary: "完成" } },
+      ],
+      usage: { input_tokens: 5, output_tokens: 5 },
+      stop_reason: "tool_use",
+    };
+    const { fetchImpl, calls } = capturedFetch(200, body);
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    const res = await port.generate({
+      messages: [{ role: "user", content: "解读" }],
+      structuredOutputSchema: SCHEMA,
+      timeoutMs: 5000,
+    });
+    const sentBody = JSON.parse((calls[0]?.init as { body: string }).body) as Record<string, unknown>;
+    const tools = sentBody["tools"] as Array<Record<string, unknown>>;
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.["name"]).toBe("structured_output");
+    expect(tools[0]?.["input_schema"]).toEqual(SCHEMA);
+    expect(sentBody["tool_choice"]).toEqual({ type: "tool", name: "structured_output" });
+    expect(res.structuredOutput).toEqual({ summary: "完成" });
+    expect(res.stopReason).toBe("tool_use");
+  });
+
+  it("强制工具未被调用 → ModelPortError(invalid_output)（进内核修复轮）", async () => {
+    const { fetchImpl } = capturedFetch(200, {
+      model: "m",
+      content: [{ type: "text", text: "我不用工具" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stop_reason: "end_turn",
+    });
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    await expect(
+      port.generate({
+        messages: [{ role: "user", content: "x" }],
+        structuredOutputSchema: SCHEMA,
+        timeoutMs: 5000,
+      }),
+    ).rejects.toMatchObject({ kind: "invalid_output", name: "ModelPortError" });
+  });
+
+  it("HTTP 401 → unavailable；网络错误 → unavailable；AbortSignal 超时 → timeout", async () => {
+    const { fetchImpl } = capturedFetch(401, { error: { message: "bad token" } });
+    const port = new AnthropicModelPort({ authToken: "bad", fetchImpl });
+    await expect(
+      port.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 5000 }),
+    ).rejects.toMatchObject({ kind: "unavailable" });
+
+    const failing = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as unknown as typeof fetch;
+    const port2 = new AnthropicModelPort({ authToken: "t", fetchImpl: failing });
+    await expect(
+      port2.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 5000 }),
+    ).rejects.toMatchObject({ kind: "unavailable" });
+
+    const aborting = (async (_url: string | URL, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal;
+      return await new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const e = new Error("The operation was aborted due to timeout");
+          e.name = "TimeoutError";
+          reject(e);
+        });
+      });
+    }) as unknown as typeof fetch;
+    const port3 = new AnthropicModelPort({ authToken: "t", fetchImpl: aborting });
+    await expect(
+      port3.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 20 }),
+    ).rejects.toMatchObject({ kind: "timeout" });
+  });
+
+  it("无任何鉴权配置 → 直接 unavailable（不发请求）", async () => {
+    const { fetchImpl, calls } = capturedFetch();
+    // 显式空 env：测试机可能真实配置了 ANTHROPIC_AUTH_TOKEN
+    const port = new AnthropicModelPort({ fetchImpl, env: {} });
+    await expect(
+      port.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 1000 }),
+    ).rejects.toMatchObject({ kind: "unavailable" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ModelPortError 类型化纪律：所有失败都是 ModelPortError 实例", async () => {
+    const { fetchImpl } = capturedFetch(500, {});
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    try {
+      await port.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 1000 });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ModelPortError);
+    }
+  });
+});
