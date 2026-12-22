@@ -1,0 +1,106 @@
+/**
+ * Mesh Assessment 领域投影——装配在组合根（规范：内核不感知领域）。
+ * 经 kernel refSources 扩展点提供 mesh workflow 约定的两个伪输出键：
+ * - "facts"        → mesh.risk.assess 入参 {subject, facts:[{key,value}]}
+ * - "report_input" → report.generate 入参（确定性台账，由 nodeStates/outputs 组装）
+ */
+import type {
+  CapabilityNode,
+  CapabilityRegistry,
+  WorkflowDefinition,
+} from "@agent-platform/contracts";
+import type { RefSourceProvider } from "@agent-platform/platform";
+
+/** 固定检测链节点名 → capabilityId（mesh workflow 约定，见 capability-mesh 的 meshAssessmentWorkflow） */
+const CAPABILITY_BY_NODE: Record<string, string> = {
+  parse: "mesh.parse",
+  topology: "mesh.topology.inspect",
+  selfx: "mesh.self_intersection.check",
+  manifold_import: "mesh.manifold.import_test",
+  boolean_diff: "mesh.boolean.difference_test",
+};
+
+/** workflow 是数据：组合根按用户参数覆写 scan 根目录（覆盖 mesh 包内的 "models" 字面量） */
+export function applyScanRoot(def: WorkflowDefinition, modelsDir: string): void {
+  const scan = def.nodes["scan"] as CapabilityNode | undefined;
+  if (scan === undefined || scan.kind !== "capability") {
+    throw new Error("meshAssessmentWorkflow 缺少 scan 能力节点");
+  }
+  scan.input = { type: "literal", value: { root: modelsDir } };
+}
+
+function summarize(
+  node: string,
+  status: string,
+  output: Record<string, unknown> | undefined,
+  unknownReason?: string,
+): string {
+  if (status !== "succeeded" || output === undefined) {
+    return `状态=${status}${unknownReason !== undefined ? `（${unknownReason}）` : ""}`;
+  }
+  switch (node) {
+    case "parse":
+      return `format=${String(output["format"])}, triangleCount=${String(output["triangleCount"])}`;
+    case "topology":
+      return `boundaryEdges=${String(output["boundaryEdges"])}, nonManifoldEdges=${String(output["nonManifoldEdges"])}, connectedComponents=${String(output["connectedComponents"])}`;
+    case "selfx":
+      return `status=${String(output["status"])}, intersectionCount=${String(output["intersectionCount"])}`;
+    case "manifold_import":
+      return `imported=${String(output["imported"])}`;
+    case "boolean_diff":
+      return `success=${String(output["success"])}`;
+    default:
+      return JSON.stringify(output).slice(0, 120);
+  }
+}
+
+export function meshRefSources(registry: CapabilityRegistry): Record<string, RefSourceProvider> {
+  const versionOf = (capabilityId: string): string =>
+    registry.get(capabilityId)?.descriptor.version ?? "unknown";
+
+  return {
+    facts: (view) => {
+      const subject =
+        view.facts.find((f) => f.key === "mesh.triangle_count")?.subject ?? view.runId;
+      return {
+        subject,
+        facts: view.facts.map((f) => ({ key: f.key, value: f.value })),
+      };
+    },
+    report_input: (view) => {
+      const scan = view.outputs["scan"] as { models?: Array<{ path: string }> } | undefined;
+      const models = (scan?.models ?? []).map((m) => m.path);
+      const subject = models[0] ?? view.runId;
+      const detections = Object.entries(CAPABILITY_BY_NODE).flatMap(([node, capabilityId]) => {
+        const st = view.nodeStates[node];
+        if (st === undefined) return [];
+        const reportStatus =
+          st.status === "succeeded" || st.status === "unknown" || st.status === "failed"
+            ? st.status
+            : "skipped";
+        return [
+          {
+            capabilityId,
+            version: versionOf(capabilityId),
+            subject,
+            status: reportStatus,
+            summary: summarize(node, st.status, view.outputs[node] as Record<string, unknown> | undefined, st.unknownReason),
+          },
+        ];
+      });
+      const risk = view.outputs["risk"] as
+        | { level?: string; reasons?: unknown[] }
+        | undefined;
+      return {
+        runLabel: `mesh-assessment ${view.runId}`,
+        models,
+        detections,
+        riskResults:
+          risk?.level !== undefined
+            ? [{ subject, level: risk.level, reasons: risk.reasons ?? [] }]
+            : [],
+        generatedAt: new Date().toISOString(),
+      };
+    },
+  };
+}

@@ -34,6 +34,11 @@ export interface IpcInvoke {
   timeoutMs: number;
   runId: string;
   nodeId: string;
+  /**
+   * 只读文件根目录（V1 约定）：宿主已在派发前过 Policy（G1/G3 域），
+   * 子进程内据此构造只读围栏 fs；不做逐次 G3（简化，见规范 §7.1 注记）。
+   */
+  fsRoots?: readonly string[];
 }
 
 /** 与 CapabilityResult 对齐，但全部为纯 JSON 数据 */

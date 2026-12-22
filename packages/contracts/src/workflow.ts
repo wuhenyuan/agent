@@ -13,10 +13,15 @@ export type DegradationPolicy =
   | "fallback_workflow"
   | "reject_run";
 
-/** 节点输入：静态值或运行时引用（前序节点输出 / facts） */
+/** 节点输入：静态值、运行时引用（前序节点输出 / facts）、或二者组合成的对象 */
 export type NodeInputSpec =
   | { type: "literal"; value: unknown }
-  | { type: "ref"; path: string };
+  | { type: "ref"; path: string }
+  | {
+      /** 组合对象：每个字段各自为 literal/ref（解决"ref 结果只是对象的一个字段"的组装需求） */
+      type: "object";
+      properties: Record<string, NodeInputSpec>;
+    };
 
 export interface CapabilityNode {
   kind: "capability";

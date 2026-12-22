@@ -376,7 +376,7 @@ type WorkflowNode =
 interface CapabilityNode {
   kind: "capability";
   capabilityRef: { id: string; versionRange: string };
-  input: NodeInputSpec;          // 静态值 / 上下文引用 / 前序 facts 引用
+  input: NodeInputSpec;          // 静态值 / 引用 / object 组合（字段各自为 literal 或 ref）
   timeoutMs?: number;
 }
 
@@ -426,9 +426,10 @@ interface PlanStep {
 
 - 只有 Workflow 定义中显式声明的 PlanGateNode 允许接收执行中提议；其余节点一律确定性；
 - LLM 提议不能修改/删除已完成的节点，不能移除门禁类节点（如风险判定、报告生成）；
-- 补充轮数上限（V1 默认 `maxSupplementRounds = 3`）；
+- 补充轮数上限（V1 默认 `maxSupplementRounds = 3`）。轮数语义：**每次 gate 访问执行一轮"提议→校验→补充"**，`supplementRounds` 跨 gate 访问（含 resume 重入）累计，达到上限后不再调模型、直接走 defaultBranch；建议把 propose 节点放在 gate→目标 的路由死区，只由 gate 执行（避免线性流与 gate 重复询问模型）；
 - 补充步骤消耗统一预算，超预算即止；
-- 计划展开后的子步骤仍是普通 CapabilityNode，享受同样的状态、事件、重试与观测。
+- 计划展开后的子步骤仍是普通 CapabilityNode，享受同样的状态、事件、重试与观测；
+- ref 语法内置（input / nodes.<n>.output / facts:<s>#<k>），组合根可经 **refSources 扩展点**注入额外输出源（provider 收到 run 只读视图）——机制领域无关，领域投影留在组合根，内核不感知领域。
 
 参考主流程形态（Mesh 评估，示意）：
 
@@ -451,6 +452,7 @@ scan(fs.scan_models)
 ```
 created → planned → running ⇄ waiting_approval → completed
                          ↘ failed | cancelled
+cancelled --resume→ running（恢复专有迁移：中断 run 续跑完成后落 completed）
 ```
 
 **Node 状态**：`pending → running → succeeded | failed | skipped | unknown`。
@@ -583,7 +585,8 @@ interface IpcEnvelope {
 
 - payload 一律过对应契约 JSON Schema 校验后才允许进入 State；
 - 握手：Execution 启动时交换 protocolVersion，主版本不匹配 → `failed(category: "permanent", code: "PROTOCOL_VERSION_MISMATCH")`；
-- 大型网格数据不进入 payload——只传 ArtifactRef（D14）。
+- 大型网格数据不进入 payload——只传 ArtifactRef（D14）；
+- invoke 信封携带 `fsRoots`（只读根目录集合）：宿主已在派发前过 Policy（G1/G3 域），子进程内据此构造**只读围栏 fs**（根目录钉死防逃逸）；子进程内不做逐次 G3（V1 简化——隔离由进程边界 + 根围栏承担，逐次 G3 在内核边界对 inprocess 能力生效）。
 
 ### 7.2 统一 Execution 管理（D15）
 
@@ -606,7 +609,8 @@ interface ExecutionHandle {
 统一保证：
 
 - 超时 → graceful cancel → 宽限期后 force；结果落 unknown（§6.6）；
-- 取消传播：AbortSignal → 协议 cancel 消息 → SIGTERM/SIGKILL 或 worker.terminate；
+- 取消传播：AbortSignal → 协议 cancel 消息 → SIGTERM/SIGKILL；
+- **终态立即回收进程**：V1 每次执行独占进程、无连接池，result 交付后即 kill——残留子进程会钉住宿主事件循环（§7.3）；
 - 结束必清理：临时目录删除，或转注册为 Artifact；
 - 子进程崩溃 / 非零退出 → `failed(category: "resource")`，按 §6.1 重试语义处理。
 
