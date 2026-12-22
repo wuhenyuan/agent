@@ -538,7 +538,11 @@ export class KernelExecutionManager implements ExecutionManager {
       }
     });
 
+    // stderr 尾部环形缓冲：异常退出时附进错误详情（可诊断性——退出码本身往往不够）
+    const stderrTail: string[] = [];
     proc.onStderrLine((line) => {
+      stderrTail.push(line);
+      if (stderrTail.length > 20) stderrTail.shift();
       logger.debug(`[executor stderr] ${line}`);
     });
 
@@ -550,6 +554,10 @@ export class KernelExecutionManager implements ExecutionManager {
         category: "resource",
         message: `executor exited before producing a result (code=${info.code}, signal=${info.signal})`,
         retryable: true,
+        detail:
+          stderrTail.length > 0
+            ? { stderrTail: stderrTail.slice(-10) }
+            : undefined,
       });
     });
 

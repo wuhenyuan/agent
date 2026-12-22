@@ -19,7 +19,7 @@ import type {
   ModelStreamEvent,
   ToolDefinition,
 } from "@agent-platform/contracts";
-import { ModelPortError } from "@agent-platform/contracts";
+import { ModelPortError, validateJsonSchema } from "@agent-platform/contracts";
 
 const FORCED_TOOL_NAME = "structured_output";
 const DEFAULT_MODEL = "claude-sonnet-5-5";
@@ -64,6 +64,22 @@ function normalizeBaseUrl(raw: string | undefined): string {
   let url = raw ?? "https://api.anthropic.com";
   if (!/^https?:\/\//.test(url)) url = `https://${url}`;
   return url.replace(/\/+$/, "");
+}
+
+/** 弱模型兼容：未调强制工具时，尝试把纯文本当 JSON 候选（容忍 ```json 围栏与前后解释文本） */
+function parseTextJsonCandidate(text: string): unknown {
+  let t = text.trim();
+  const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(t);
+  if (fence !== null && fence[1] !== undefined) t = (fence[1] as string).trim();
+  const firstOpen = t.search(/[{[]/);
+  if (firstOpen < 0) return undefined;
+  const lastClose = Math.max(t.lastIndexOf("}"), t.lastIndexOf("]"));
+  if (lastClose <= firstOpen) return undefined;
+  try {
+    return JSON.parse(t.slice(firstOpen, lastClose + 1)) as unknown;
+  } catch {
+    return undefined;
+  }
 }
 
 /** 内部：组合最终配置（环境变量作缺省，显式参数优先） */
@@ -156,18 +172,34 @@ export class AnthropicModelPort implements ModelPort {
     const textParts = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "");
     const toolUses = blocks.filter((b) => b.type === "tool_use");
 
-    // 结构化输出判定：强制工具必须被调用
+    // 结构化输出判定：优先取强制工具入参；未调工具时回退解析纯文本 JSON（弱模型兼容路径）。
+    // 两条路径统一过契约层校验器（§6.4：structuredOutput 必须过 schema 才有效；
+    // 失败抛 invalid_output 并携带 validationErrors，供内核修复轮精准回喂）。
     let structuredOutput: unknown;
     if (request.structuredOutputSchema !== undefined) {
       const forced = toolUses.find((b) => b.name === FORCED_TOOL_NAME);
-      if (forced === undefined) {
+      const text = textParts.join("\n");
+      const candidate =
+        forced !== undefined ? forced.input : parseTextJsonCandidate(text);
+      if (candidate === undefined) {
         throw new ModelPortError(
           "invalid_output",
-          "anthropic: forced structured_output tool was not invoked",
+          "anthropic: forced structured_output tool was not invoked and content is not a JSON object",
           { raw: JSON.stringify(raw).slice(0, 500) },
         );
       }
-      structuredOutput = forced.input;
+      const issues = validateJsonSchema(request.structuredOutputSchema, candidate);
+      if (issues.length > 0) {
+        throw new ModelPortError(
+          "invalid_output",
+          `anthropic: structured output failed schema validation (${issues.length} issue(s))`,
+          {
+            raw: JSON.stringify(candidate).slice(0, 800),
+            validationErrors: issues,
+          },
+        );
+      }
+      structuredOutput = candidate;
     }
 
     const otherToolCalls = toolUses

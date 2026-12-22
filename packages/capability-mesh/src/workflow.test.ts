@@ -35,8 +35,8 @@ describe("registerMeshCapabilities", () => {
   const registry = new RecordingRegistry();
   registerMeshCapabilities(registry);
 
-  it("注册全部 8 个能力", () => {
-    expect(registry.bindings.size).toBe(8);
+  it("注册全部 9 个能力", () => {
+    expect(registry.bindings.size).toBe(9);
     expect([...registry.bindings.keys()].sort()).toEqual([
       "fs.scan_models",
       "mesh.boolean.difference_test",
@@ -44,9 +44,19 @@ describe("registerMeshCapabilities", () => {
       "mesh.parse",
       "mesh.risk.assess",
       "mesh.self_intersection.check",
+      "mesh.thinwall.inspect",
       "mesh.topology.inspect",
       "report.generate",
     ]);
+  });
+
+  it("thinwall 走 python Binding（expensive 禁止 inprocess，D17）", () => {
+    const binding = registry.bindings.get("mesh.thinwall.inspect")!;
+    expect(binding.kind).toBe("python");
+    if (binding.kind !== "python") return;
+    expect(binding.transport).toBe("stdio-jsonrpc");
+    expect(binding.descriptor.executionHints.costTier).toBe("expensive");
+    expect(binding.descriptor.executionHints.timeoutMs).toBe(600_000);
   });
 
   it("cheap 三能力走 inprocess（executor 直挂）", () => {
@@ -135,6 +145,7 @@ describe("meshAssessmentWorkflow（§12.2 固定主流程）", () => {
       "selfx",
       "manifold_import",
       "boolean_diff",
+      "thinwall",
       "interpret",
       "gate",
       "propose",
@@ -172,7 +183,7 @@ describe("meshAssessmentWorkflow（§12.2 固定主流程）", () => {
       type: "object",
       properties: { modelPath: { type: "ref", path: MESH_ASSESSMENT_NODE_REFS.modelPath } },
     };
-    for (const name of ["parse", "topology", "selfx", "manifold_import", "boolean_diff"] as const) {
+    for (const name of ["parse", "topology", "selfx", "manifold_import", "boolean_diff", "thinwall"] as const) {
       expect(capabilityNode(workflow.nodes, name).input).toEqual(modelPathInput);
     }
     expect(MESH_ASSESSMENT_NODE_REFS.modelPath).toBe("nodes.scan.output.models.0.path");

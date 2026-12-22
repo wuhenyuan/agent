@@ -5,6 +5,7 @@
 export * from "./artifact.js";
 export * from "./budget.js";
 export * from "./observability.js";
+export * from "./jsonschema.js";
 export * from "./capability.js";
 export * from "./state.js";
 export * from "./events.js";

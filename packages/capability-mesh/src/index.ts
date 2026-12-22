@@ -33,6 +33,12 @@ import { meshManifoldImportTestExecutor } from "./capabilities/manifold-import.j
 import { meshBooleanDifferenceTestExecutor } from "./capabilities/boolean-diff.js";
 import { meshRiskAssessExecutor } from "./capabilities/risk-rules.js";
 import { reportGenerateExecutor } from "./capabilities/report.js";
+import {
+  THINWALL_INSPECT_ID,
+  THINWALL_INSPECT_VERSION,
+  thinwallInspectDescriptor,
+} from "./capabilities/thinwall.js";
+import { fileURLToPath } from "node:url";
 
 import { loadManifoldModule, setManifoldLoaderForTests } from "./capabilities/manifold-loader.js";
 import type { ManifoldModule } from "./capabilities/manifold-loader.js";
@@ -80,19 +86,28 @@ export {
   reportGenerateExecutor,
   loadManifoldModule,
   setManifoldLoaderForTests,
+  THINWALL_INSPECT_ID,
+  THINWALL_INSPECT_VERSION,
+  thinwallInspectDescriptor,
 };
 
 export type { CapabilityRegistry, WorkflowDefinition };
 
 /**
- * 注册全部 8 个 Mesh Assessment 能力。
+ * 注册全部 Mesh Assessment 能力。
  * Binding 规则（D17：仅 costTier=cheap 允许 inprocess）：
  * - inprocess：fs.scan_models / mesh.risk.assess / report.generate（cheap）
  * - worker：mesh.parse / mesh.topology.inspect / mesh.self_intersection.check /
  *   mesh.manifold.import_test / mesh.boolean.difference_test（medium）
  *   module 相对仓库根（内核 spawn cwd=仓库根），exportName 为对应文件导出的执行器常量。
+ * - python：mesh.thinwall.inspect（expensive）——首个 Python Binding（§7），实现体
+ *   python/capabilities.py，复用 meshFIxer 的 meshfix.detect；meshfixSrc 经 opts 注入
+ *   （组合根 --meshfix-src），缺省时执行器按 unknown("python_deps_missing") 诚实降级。
  */
-export function registerMeshCapabilities(registry: CapabilityRegistry): void {
+export function registerMeshCapabilities(
+  registry: CapabilityRegistry,
+  opts: { meshfixSrc?: string } = {},
+): void {
   registry.register({
     descriptor: fsScanModelsExecutor.describe(),
     kind: "inprocess",
@@ -138,6 +153,19 @@ export function registerMeshCapabilities(registry: CapabilityRegistry): void {
     kind: "worker",
     module: "packages/capability-mesh/src/capabilities/boolean-diff.ts",
     exportName: "meshBooleanDifferenceTestExecutor",
+  });
+
+  // index.ts 位于 src/ 下，python/ 在包根 → 相对路径是 ../python
+  const executorPath = fileURLToPath(new URL("../python/executor.py", import.meta.url));
+  registry.register({
+    descriptor: thinwallInspectDescriptor,
+    kind: "python",
+    command: [
+      "python",
+      executorPath,
+      ...(opts.meshfixSrc !== undefined ? ["--meshfix-src", opts.meshfixSrc] : []),
+    ],
+    transport: "stdio-jsonrpc",
   });
 }
 
@@ -266,6 +294,14 @@ export function meshAssessmentWorkflow(): WorkflowDefinition {
       input: modelPathInput,
       outputAs: "boolean_diff",
       timeoutMs: 30_000,
+    },
+    thinwall: {
+      kind: "capability",
+      capabilityRef: { id: "mesh.thinwall.inspect", versionRange: "^1.0.0" },
+      input: modelPathInput,
+      outputAs: "thinwall",
+      // Python Binding（meshFIxer M1）：大模型加载+射线检测+体素仲裁，10 分钟上限
+      timeoutMs: 600_000,
     },
     interpret: {
       kind: "agent",

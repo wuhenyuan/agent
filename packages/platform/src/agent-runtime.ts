@@ -345,6 +345,15 @@ export class AgentRuntime {
     if (args.extraContext !== undefined) {
       sections.push(args.extraContext);
     }
+    // 输出纪律（模型无关的协议要求，弱模型尤需明示）：结构化结果必须经 structured_output
+    // 工具提交，禁止纯文本作答——文本回答会被适配器判 invalid_output 进入修复轮。
+    if (planLike || args.node.structuredOutputSchema !== undefined) {
+      sections.push(
+        "# 输出纪律（必须遵守）\n" +
+          "必须调用 structured_output 工具提交结果：工具参数就是结构化输出本身，" +
+          "必须完全符合给定的 JSON Schema（不得添加额外字段）；不要用纯文本回答。",
+      );
+    }
     return [{ role: "user", content: sections.join("\n\n") }];
   }
 

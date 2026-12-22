@@ -18,6 +18,7 @@ const CAPABILITY_BY_NODE: Record<string, string> = {
   selfx: "mesh.self_intersection.check",
   manifold_import: "mesh.manifold.import_test",
   boolean_diff: "mesh.boolean.difference_test",
+  thinwall: "mesh.thinwall.inspect",
 };
 
 /** workflow 是数据：组合根按用户参数覆写 scan 根目录（覆盖 mesh 包内的 "models" 字面量） */
@@ -56,6 +57,8 @@ function summarize(
       return `imported=${String(output["imported"])}`;
     case "boolean_diff":
       return `success=${String(output["success"])}`;
+    case "thinwall":
+      return `thinFaces=${String(output["thinFaces"])}/${String(output["sampledFaces"])} sampled @ ${String(output["thresholdMm"])}mm (min=${String(output["minThicknessMm"])}mm)`;
     default:
       return JSON.stringify(output).slice(0, 120);
   }

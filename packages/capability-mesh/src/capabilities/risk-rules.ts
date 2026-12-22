@@ -85,6 +85,19 @@ export const BUILT_IN_RISK_RULES: readonly RiskRuleConfig[] = [
     message: "存在零面积退化三角形",
   },
   {
+    ruleId: "risk.thin_wall",
+    factKey: "thin_wall",
+    matcher: {
+      kind: "and",
+      all: [
+        { kind: "field_equals", field: "status", equals: "exact" },
+        { kind: "field_gt", field: "thinFaces", threshold: 0 },
+      ],
+    },
+    weight: 2,
+    message: "存在薄壁区域：低于可打印壁厚阈值（3D 打印可能失效/变形）",
+  },
+  {
     ruleId: "risk.self_intersection",
     factKey: "self_intersection",
     matcher: {

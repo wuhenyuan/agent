@@ -12,6 +12,7 @@
  *   --unavailable-model   注入 LLM 不可用（降级验收，§8.3）
  *   --model <fake|anthropic|none>  模型选择；缺省自动：有 ANTHROPIC_AUTH_TOKEN/API_KEY 用 anthropic，否则 fake
  *   --model-name <id>     Anthropic 模型 id；缺省 ANTHROPIC_MODEL，再缺省 claude-sonnet-5-5
+ *   --meshfix-src <path>  meshFIxer 源码路径（Python 薄壁检测能力依赖；缺省能力按 unknown 降级）
  *
  * 模型接入（D8 可替换）：anthropic 走 Anthropic Messages API，鉴权/网关口径与 Claude Code
  * 环境变量一致（ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY）。
@@ -52,6 +53,7 @@ interface CliArgs {
   unavailableModel: boolean;
   model: ModelChoice;
   modelName?: string;
+  meshfixSrc?: string;
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
@@ -97,6 +99,9 @@ function parseArgs(argv: readonly string[]): CliArgs {
       }
       case "--model-name":
         args.modelName = argv[++i] as string;
+        break;
+      case "--meshfix-src":
+        args.meshfixSrc = argv[++i] as string;
         break;
       default:
         throw new Error(`未知参数：${a}（用法见文件头注释）`);
@@ -173,7 +178,7 @@ export async function runAssess(args: CliArgs): Promise<number> {
   mkdirSync(nodePath.dirname(nodePath.resolve(args.db)), { recursive: true });
 
   const registry = new CapabilityRegistryImpl();
-  registerMeshCapabilities(registry);
+  registerMeshCapabilities(registry, { meshfixSrc: args.meshfixSrc });
 
   const storage = new SqliteStoragePort(nodePath.resolve(args.db));
   const sink = new JsonlObservabilitySink(

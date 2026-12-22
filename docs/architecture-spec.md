@@ -160,7 +160,7 @@ Capability
 
 跨进程边界上，契约以**版本化、语言无关的协议**表达：由 TS 定义生成的标准 JSON Schema + §7.1 的 IpcEnvelope 信封。Python / Native 等其他语言按该协议实现同一契约，不依赖 TS 运行时，不直接传递 TS 对象。
 
-契约层不 import zod 或任何校验库——校验发生在内核边界处。
+最小 JSON Schema 校验器（§11）**实现在契约层**：内核边界（Capability I/O 与 LLM 结构化输出的最终校验）与适配器（ModelPort 结构化输出预检，失败映射 invalid_output 进修复轮）共用同一实现，避免两份校验器语义漂移。契约层不引入 zod/ajv 等外部校验库。
 
 ---
 
@@ -550,7 +550,7 @@ Port 接口定义在契约层；Adapter 在组合根装配注入。
 | **Storage** | run/node/event/fact/annotation 的持久化与查询 | node:sqlite（Node 内置 SQLite，零原生依赖） | 仅内核使用；领域经 ctx.storage 访问运行级空间 |
 | **Filesystem** | 范围化文件访问：根目录钉死、glob 白名单、路径规范化防逃逸、每次 open 过 Policy | 本地 fs 实现 | 领域经 ctx.fs |
 | **Worker** | 受限并发执行、CPU 密集隔离（独立进程，满足 D17） | V1：node 子进程承载 tsx 入口，与 Python/Cli 共用 §7.1 进程传输与信封协议 | 平台按 Binding 自动派发 |
-| **Python** | 子进程 + stdio JSON-RPC，信封协议见 §7.1（形态对齐 MCP） | spawn python | 领域以 Binding 声明，见下 |
+| **Python** | 子进程 + stdio JSON-RPC，信封协议见 §7.1（形态对齐 MCP）；子进程内按 invoke.fsRoots 构造只读围栏（§7.1 注记）；首个产品化执行器随 mesh 领域包交付（python/executor.py，能力注册表内置于该目录 capabilities.py） | spawn python | 领域以 Binding 声明，见下 |
 | **WASM** | 进程内模块加载（worker 隔离） | manifold-3d（emsdk 构建） | 同上 |
 | **Native** | 子进程 CLI 约定：输入文件 + `--report` JSON 输出（沿用 @pip/cli 已有模式） | spawn + 临时目录 | 同上 |
 
@@ -750,7 +750,8 @@ V1 内核以以下纵切面验收。**切面覆盖全部七个内核组件**。
 | `mesh.self_intersection.check` | 自相交检测 | meshfix 验收门（G2）经验 | status 为 exact 或 **unknown（含 reason，如 timeout）** |
 | `mesh.manifold.import_test` | Manifold 导入测试 | manifold-3d（WASM Binding） | 导入成败、容错行为 |
 | `mesh.boolean.difference_test` | Boolean 差测试 | manifold-3d | 成败、错误类别 |
-| `mesh.risk.assess` | 风险规则引擎 | 新写（规则表驱动，DecisionNode 语义） | 风险等级 + 证据引用 |
+| `mesh.thinwall.inspect` | 薄壁检测（**Python Binding，首个复用既有 Python 资产**） | meshFIxer `meshfix.detect.ray_thickness`（Embree 法线距离射线三段混合，实测 1.4M 面 ~12s） | 采样面数、低于阈值面数与比例、最小/中位厚度、无命中/仲裁面数；依赖缺失时按 unknown 降级 |
+| `mesh.risk.assess` | 风险规则引擎 | 新写（规则表驱动，DecisionNode 语义） | 风险等级 + 证据引用（含薄壁规则 thinFaces>0） |
 | `report.generate` | 确定性报告层 | 新写（参照 pip engine JSON 报告形态） | §8.3 确定性层全部字段 |
 
 背景依据（来自 meshFIxer 实测教训，构成检测必要性）：manifold3d 对带自交输入**静默输出垃圾**；CGAL 在 2.2M+ 面确定性崩溃。因此"迁移 Manifold 评估"必须做显式专项检测，且 unknown 状态必须如实上报。

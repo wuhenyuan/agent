@@ -113,7 +113,47 @@ describe("AnthropicModelPort", () => {
     expect(res.stopReason).toBe("tool_use");
   });
 
-  it("强制工具未被调用 → ModelPortError(invalid_output)（进内核修复轮）", async () => {
+  it("强制工具未被调用但正文是合法 JSON 文本 → 回退解析并通过校验", async () => {
+    const ok = { summary: "文本回退" };
+    const { fetchImpl } = capturedFetch(200, {
+      model: "m",
+      content: [{ type: "text", text: "结论如下：\n```json\n" + JSON.stringify(ok) + "\n```\n以上。" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stop_reason: "end_turn",
+    });
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    const res = await port.generate({
+      messages: [{ role: "user", content: "x" }],
+      structuredOutputSchema: SCHEMA,
+      timeoutMs: 5000,
+    });
+    expect(res.structuredOutput).toEqual(ok);
+  });
+
+  it("强制工具未调用且文本 JSON 不符 schema → invalid_output 携带 validationErrors", async () => {
+    const { fetchImpl } = capturedFetch(200, {
+      model: "m",
+      content: [{ type: "text", text: '{"summary":"ok","extra":1}' }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stop_reason: "end_turn",
+    });
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    try {
+      await port.generate({
+        messages: [{ role: "user", content: "x" }],
+        structuredOutputSchema: SCHEMA,
+        timeoutMs: 5000,
+      });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect((err as ModelPortError).kind).toBe("invalid_output");
+      const detail = (err as ModelPortError).detail as { validationErrors?: unknown[] };
+      expect(Array.isArray(detail.validationErrors)).toBe(true);
+      expect(detail.validationErrors?.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("强制工具未被调用且正文非 JSON → invalid_output（原始口径保留）", async () => {
     const { fetchImpl } = capturedFetch(200, {
       model: "m",
       content: [{ type: "text", text: "我不用工具" }],

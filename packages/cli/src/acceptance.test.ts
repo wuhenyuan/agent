@@ -172,9 +172,13 @@ describe("§12.3 验收", () => {
       expect(report["modelCount"]).toBe(1);
       expect(report["overallRiskLevel"]).toBe("low"); // 水密立方体：全部检测通过
       const detections = report["detections"] as Array<Record<string, unknown>>;
-      expect(detections).toHaveLength(5);
+      expect(detections).toHaveLength(6);
       for (const d of detections) {
-        expect(d["status"]).toBe("succeeded");
+        // thinwall 为 Python Binding（expensive）：本机无 meshfix 源码注入时按 unknown 诚实降级
+        const expected = d["capabilityId"] === "mesh.thinwall.inspect"
+          ? expect.stringMatching(/^(succeeded|unknown)$/)
+          : "succeeded";
+        expect(d["status"]).toEqual(expected);
         expect(String(d["version"])).toMatch(/^\d+\.\d+\.\d+$/); // 检测版本表
       }
       // 分析层（annotations）：interpret + compose 均产出、内容为 LLM 结构化注解
@@ -206,7 +210,7 @@ describe("§12.3 验收", () => {
 
       expect(outcome.status).toBe("completed");
       const report = outcome.outputs["report"] as Record<string, unknown>;
-      expect(report["detections"]).toHaveLength(5); // 确定性层完整
+      expect(report["detections"]).toHaveLength(6); // 确定性层完整
       expect(report["overallRiskLevel"]).toBeDefined();
       // interpret / compose 降级：marker annotation（llm_unavailable）
       const interpretAnn = outcome.annotations.find((a) => a.key === "interpret");
@@ -254,7 +258,7 @@ describe("§12.3 验收", () => {
       expect(events.some((e) => e.type === "plan.rejected")).toBe(true);
       expect(outcome.decisions.some((d) => d.kind === "plan.accepted")).toBe(true);
       const report = outcome.outputs["report"] as Record<string, unknown>;
-      expect(report["detections"]).toHaveLength(5);
+      expect(report["detections"]).toHaveLength(6);
       storage.close();
     },
   );
