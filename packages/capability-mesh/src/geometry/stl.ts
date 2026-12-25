@@ -101,7 +101,8 @@ export function parseAsciiStl(text: string): StlParseResult {
       continue;
     }
     if (token.startsWith("endsolid")) {
-      break;
+      // 多 solid 拼接的 ASCII STL：继续解析后续 solid，不在此截断
+      continue;
     }
     if (token.startsWith("facet")) {
       if (facetOpen) throw stlFailure(`第 ${lineNo + 1} 行：facet 嵌套`);

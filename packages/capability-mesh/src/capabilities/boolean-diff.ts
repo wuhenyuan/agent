@@ -65,6 +65,7 @@ export const meshBooleanDifferenceTestDescriptor: CapabilityDescriptor = {
     concurrency: "exclusive",
   },
   stability: "experimental",
+  allowInPlan: true,
 };
 
 export const meshBooleanDifferenceTestExecutor = defineExecutor<
@@ -103,8 +104,10 @@ export const meshBooleanDifferenceTestExecutor = defineExecutor<
     let model: WasmManifold | null = null;
     let cutter: WasmManifold | null = null;
     let difference: WasmManifold | null = null;
+    let stage: "import" | "difference" = "import";
     try {
       model = new wasm.Manifold(mesh); // NotManifold 等在此抛出
+      stage = "difference";
       const box = model.boundingBox();
       const longest = Math.max(
         Math.abs(box.max[0]! - box.min[0]!),
@@ -132,12 +135,33 @@ export const meshBooleanDifferenceTestExecutor = defineExecutor<
         resultTriangles: difference.numTri(),
       });
     } catch (error) {
-      // 导入失败（如自交输入被拒）与布尔失败都归为"该模型布尔管线不可用"的确定性结论
-      const category = isManifoldErrorShape(error) ? "permanent" : "resource";
-      return conclude(ctx, modelPath, false, category, {
-        stage: "import_or_difference",
+      if (!isManifoldErrorShape(error)) {
+        // 资源类/非 Manifold 异常（OOM、WASM abort 等）未得出结论 → unknown（§6.1），不能记为确定失败事实
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          status: "unknown",
+          reason: `boolean_difference_resource_error (${stage}): ${message}`,
+          facts: [
+            {
+              subject: modelPath,
+              key: "boolean_difference",
+              value: { status: "unknown", reason: "resource_error", stage },
+              evidence: {
+                engine: "manifold-3d",
+                method: "cube-1of8-bbox-difference",
+                weldEpsilon: DEFAULT_WELD_EPSILON,
+                capabilityVersion: MESH_BOOLEAN_DIFFERENCE_TEST_VERSION,
+                error: message,
+              },
+            },
+          ],
+        };
+      }
+      // Manifold 明确拒绝：导入阶段失败已由 manifold_import 计入风险分（stage=import 不重复计分）
+      return conclude(ctx, modelPath, false, "permanent", {
+        stage: stage === "import" ? "import" : "import_or_difference",
         error: error instanceof Error ? error.message : String(error),
-        errorStatus: isManifoldErrorShape(error) ? String((error as { code?: unknown }).code) : undefined,
+        errorStatus: String((error as { code?: unknown }).code),
       });
     } finally {
       model?.delete();
@@ -160,7 +184,12 @@ function conclude(
       key: "boolean_difference",
       value: success
         ? { status: "succeeded", success: true }
-        : { status: "failed", success: false, errorCategory },
+        : {
+            status: "failed",
+            success: false,
+            errorCategory,
+            stage: detail["stage"] === "import" ? "import" : "difference",
+          },
       evidence: {
         engine: "manifold-3d",
         method: "cube-1of8-bbox-difference",

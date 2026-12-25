@@ -238,7 +238,7 @@ const COMPOSE_INSTRUCTIONS = [
 /**
  * 规范 §12.2 固定主流程：
  * scan → parse → topology → selfx → manifold_import → boolean_diff →
- * interpret → gate（propose，maxSupplementRounds=3，defaultBranch/afterSupplement=risk）→
+ * interpret → gate（propose，V1 单轮补充，defaultBranch/afterSupplement=risk）→
  * risk → report → compose。
  * 节点键顺序即线性执行顺序；gate 负责校验/预算内展开 propose 计划后经 afterSupplement 跳 risk。
  * V1 无循环构造：固定主流程按清单第一个模型执行完整检测链（refs 见 MESH_ASSESSMENT_NODE_REFS）。
@@ -310,7 +310,7 @@ export function meshAssessmentWorkflow(): WorkflowDefinition {
       instructions: INTERPRET_INSTRUCTIONS,
       structuredOutputSchema: ASSESSMENT_ANNOTATION_SCHEMA,
       degradation: "skip_with_marker",
-      // 思考型模型（推理 token 占用预算与时长）：AgentNode 超时放宽到 120s
+      // 思考型模型（推理 token 占用预算与时长）：AgentNode 超时放宽到 180s
       timeoutMs: 180_000,
     },
     gate: {

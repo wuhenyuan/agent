@@ -94,9 +94,12 @@ export function meshRefSources(registry: CapabilityRegistry): Record<string, Ref
     },
     report_input: (view) => {
       const scan = view.outputs["scan"] as { models?: Array<{ path: string }> } | undefined;
-      const models = (scan?.models ?? []).map((m) => m.path);
+      const allModels = (scan?.models ?? []).map((m) => m.path);
+      // V1 单模型：只评估扫描清单首个模型；报告 models 只列实际评估对象，未覆盖清单单独披露
+      const models = allModels.slice(0, 1);
+      const unevaluatedModels = allModels.slice(1);
       const subject = models[0] ?? view.runId;
-      const detections = Object.entries(CAPABILITY_BY_NODE).flatMap(([node, capabilityId]) => {
+      const detectionNode = (node: string, capabilityId: string, version: string) => {
         const st = view.nodeStates[node];
         if (st === undefined) return [];
         const reportStatus =
@@ -106,19 +109,40 @@ export function meshRefSources(registry: CapabilityRegistry): Record<string, Ref
         return [
           {
             capabilityId,
-            version: versionOf(capabilityId),
+            version,
             subject,
             status: reportStatus,
             summary: summarize(node, st.status, view.outputs[node] as Record<string, unknown> | undefined, st.unknownReason),
           },
         ];
+      };
+      // 固定检测链节点
+      const fixed = Object.entries(CAPABILITY_BY_NODE).flatMap(([node, capabilityId]) =>
+        detectionNode(node, capabilityId, versionOf(capabilityId)),
+      );
+      // PlanGate 补充检测合成节点（<gate>.supplement.<i>）：动态纳入确定性报告台账；
+      // capabilityId/version 取自该节点落库的事实（节点名本身不含能力 id）。
+      const supplementNodes = Object.keys(view.nodeStates)
+        .filter((node) => /\.supplement\.\d+$/.test(node))
+        .sort((a, b) => {
+          const na = Number(/(\d+)$/.exec(a)?.[1] ?? 0);
+          const nb = Number(/(\d+)$/.exec(b)?.[1] ?? 0);
+          return a.split(".supplement.")[0]!.localeCompare(b.split(".supplement.")[0]!) || na - nb;
+        });
+      const supplements = supplementNodes.flatMap((node) => {
+        const fact = [...view.facts].reverse().find((f) => f.nodeId === node);
+        const capabilityId = fact?.capabilityId ?? "unknown";
+        const version = fact?.capabilityVersion ?? "unknown";
+        return detectionNode(node, capabilityId, version);
       });
+      const detections = [...fixed, ...supplements];
       const risk = view.outputs["risk"] as
         | { level?: string; reasons?: unknown[] }
         | undefined;
       return {
         runLabel: `mesh-assessment ${view.runId}`,
         models,
+        ...(unevaluatedModels.length > 0 ? { unevaluatedModels } : {}),
         detections,
         riskResults:
           risk?.level !== undefined

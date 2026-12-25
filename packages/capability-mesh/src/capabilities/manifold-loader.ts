@@ -54,12 +54,14 @@ export async function loadManifoldModule(): Promise<ManifoldModule | undefined> 
   if (cachedModule) return cachedModule;
   // 只缓存成功结果：失败（缺失/初始化异常）允许后续调用再次尝试
   pendingLoad ??= loadDefault();
-  const loaded = await pendingLoad;
-  if (loaded) {
-    cachedModule = loaded;
+  try {
+    const loaded = await pendingLoad;
+    if (loaded) cachedModule = loaded;
+    return loaded;
+  } finally {
+    // 无论成功与否都清空 in-flight promise；成功结果已进 cachedModule
     pendingLoad = undefined;
   }
-  return loaded;
 }
 
 async function loadDefault(): Promise<ManifoldModule | undefined> {

@@ -16,15 +16,18 @@ import { defineExecutor, inputObject, stringField } from "./base.js";
 export const MESH_RISK_ASSESS_ID = "mesh.risk.assess";
 export const MESH_RISK_ASSESS_VERSION = "1.0.0";
 
-export type RiskLevel = "low" | "medium" | "high";
+export type RiskLevel = "low" | "medium" | "high" | "unknown";
 
 /** 规则匹配器：单一对象形态（平台的 JSON Schema 子集无 anyOf，用 type enum + 可选字段表达分支） */
 export type RiskMatcher =
   | { kind: "number_gt"; threshold: number }
   | { kind: "field_equals"; field: string; equals: unknown }
+  | { kind: "field_not_equals"; field: string; equals: unknown }
   | { kind: "field_gt"; field: string; threshold: number }
   | { kind: "exists" }
-  | { kind: "and"; all: Array<Exclude<RiskMatcher, { kind: "and" }>> };
+  /** 事实缺失（factFound=false）时命中：关键检测没跑/没产出 → 风险未知而非低风险 */
+  | { kind: "absent" }
+  | { kind: "and"; all: Array<Exclude<RiskMatcher, { kind: "and" | "absent" }>> };
 
 export interface RiskRuleConfig {
   ruleId: string;
@@ -33,6 +36,8 @@ export interface RiskRuleConfig {
   matcher: RiskMatcher;
   weight: number;
   message: string;
+  /** 命中表示"关键检测未得出结论"（unknown/缺失）：无更高权重结论时风险等级为 unknown */
+  indeterminate?: boolean;
 }
 
 export interface RiskFactInput {
@@ -52,6 +57,7 @@ export interface RiskReason {
   matched: boolean;
   weight: number;
   message: string;
+  indeterminate?: boolean;
   evidence: { factKey: string; factFound: boolean; observedValue?: unknown };
 }
 
@@ -116,6 +122,7 @@ export const BUILT_IN_RISK_RULES: readonly RiskRuleConfig[] = [
     matcher: { kind: "field_equals", field: "status", equals: "unknown" },
     weight: 1,
     message: "自相交检测未得出结论（超时/预算超限），风险未知",
+    indeterminate: true,
   },
   {
     ruleId: "risk.manifold_import_failed",
@@ -127,14 +134,116 @@ export const BUILT_IN_RISK_RULES: readonly RiskRuleConfig[] = [
   {
     ruleId: "risk.boolean_difference_failed",
     factKey: "boolean_difference",
-    matcher: { kind: "field_equals", field: "status", equals: "failed" },
+    matcher: {
+      kind: "and",
+      all: [
+        { kind: "field_equals", field: "status", equals: "failed" },
+        // 导入阶段失败已由 manifold_import_failed 计分，避免同一根因重复计分
+        { kind: "field_not_equals", field: "stage", equals: "import" },
+      ],
+    },
     weight: 2,
     message: "布尔差测试失败：布尔运算管线对该模型不可用",
   },
+  // ---- 未得出结论（unknown / 缺失）→ 风险等级不能答 low/medium（indeterminate） ----
+  {
+    ruleId: "risk.self_intersection_unknown_with_findings",
+    factKey: "self_intersection",
+    matcher: {
+      kind: "and",
+      all: [
+        { kind: "field_equals", field: "status", equals: "unknown" },
+        { kind: "field_gt", field: "count", threshold: 0 },
+      ],
+    },
+    weight: 3,
+    message: "自相交检测未完成但已确认存在相交：已发现缺陷即按高风险处理",
+  },
+  {
+    ruleId: "risk.self_intersection_missing",
+    factKey: "self_intersection",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "自相交检测未产出结论（事实缺失）：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.thin_wall_unknown",
+    factKey: "thin_wall",
+    matcher: { kind: "field_equals", field: "status", equals: "unknown" },
+    weight: 0,
+    message: "薄壁检测未得出结论：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.thin_wall_missing",
+    factKey: "thin_wall",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "薄壁检测未产出结论（事实缺失）：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.manifold_import_unknown",
+    factKey: "manifold_import",
+    matcher: { kind: "field_equals", field: "status", equals: "unknown" },
+    weight: 0,
+    message: "Manifold 导入测试未得出结论：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.manifold_import_missing",
+    factKey: "manifold_import",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "Manifold 导入测试未产出结论（事实缺失）：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.boolean_difference_unknown",
+    factKey: "boolean_difference",
+    matcher: { kind: "field_equals", field: "status", equals: "unknown" },
+    weight: 0,
+    message: "布尔差测试未得出结论：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.boolean_difference_missing",
+    factKey: "boolean_difference",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "布尔差测试未产出结论（事实缺失）：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.boundary_edges_missing",
+    factKey: "boundary_edges",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "拓扑检测未产出边界边事实：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.non_manifold_edges_missing",
+    factKey: "non_manifold_edges",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "拓扑检测未产出非流形边事实：风险未知",
+    indeterminate: true,
+  },
+  {
+    ruleId: "risk.degenerate_triangles_missing",
+    factKey: "degenerate_triangles",
+    matcher: { kind: "absent" },
+    weight: 0,
+    message: "拓扑检测未产出退化三角形事实：风险未知",
+    indeterminate: true,
+  },
 ];
 
-export function riskLevelForWeight(totalWeight: number): RiskLevel {
+export function riskLevelForWeight(totalWeight: number, indeterminate = false): RiskLevel {
   if (totalWeight >= 3) return "high";
+  if (indeterminate) return "unknown";
   if (totalWeight >= 1) return "medium";
   return "low";
 }
@@ -154,7 +263,7 @@ export const meshRiskAssessDescriptor: CapabilityDescriptor = {
   outputSchema: {
     type: "object",
     properties: {
-      level: { enum: ["low", "medium", "high"] },
+      level: { enum: ["low", "medium", "high", "unknown"] },
       totalWeight: { type: "number", minimum: 0 },
       rulesEvaluated: { type: "number", minimum: 0 },
       reasons: {
@@ -166,6 +275,7 @@ export const meshRiskAssessDescriptor: CapabilityDescriptor = {
             matched: { type: "boolean" },
             weight: { type: "number", minimum: 0 },
             message: { type: "string" },
+            indeterminate: { type: "boolean" },
             evidence: { type: "object" },
           },
           required: ["ruleId", "matched", "weight", "evidence"],
@@ -208,7 +318,7 @@ function matcherSchemaLeaf(): Record<string, unknown> {
   return {
     type: "object",
     properties: {
-      kind: { enum: ["number_gt", "field_equals", "field_gt", "exists"] },
+      kind: { enum: ["number_gt", "field_equals", "field_not_equals", "field_gt", "exists", "absent"] },
       threshold: { type: "number" },
       field: { type: "string" },
       equals: {},
@@ -239,7 +349,7 @@ function riskAssessInputSchema(): Record<string, unknown> {
           properties: {
             ruleId: { type: "string" },
             factKey: { type: "string" },
-            matcher: matcherSchema(["number_gt", "field_equals", "field_gt", "exists", "and"]),
+            matcher: matcherSchema(["number_gt", "field_equals", "field_not_equals", "field_gt", "exists", "absent", "and"]),
             weight: { type: "number", minimum: 0, maximum: 100 },
             message: { type: "string" },
           },
@@ -259,10 +369,14 @@ export function evaluateMatcher(matcher: RiskMatcher, value: unknown): boolean {
   switch (matcher.kind) {
     case "exists":
       return value !== undefined;
+    case "absent":
+      return value === undefined;
     case "number_gt":
       return typeof value === "number" && Number.isFinite(value) && value > matcher.threshold;
     case "field_equals":
       return objectField(value, matcher.field) === matcher.equals;
+    case "field_not_equals":
+      return objectField(value, matcher.field) !== matcher.equals;
     case "field_gt": {
       const field = objectField(value, matcher.field);
       return typeof field === "number" && Number.isFinite(field) && field > matcher.threshold;
@@ -277,8 +391,16 @@ function objectField(value: unknown, field: string): unknown {
   return (value as Record<string, unknown>)[field];
 }
 
+/**
+ * 同 key 多条事实（主流程检测 + PlanGate 补充检测）取**最后一条**（最新结论）：
+ * facts 按追加序投影，补充检测在 risk.assess 之前执行，因此其结论覆盖主流程同 key 事实。
+ */
 function findFact(facts: RiskFactInput[], key: string): RiskFactInput | undefined {
-  return facts.find((fact) => fact.key === key);
+  for (let i = facts.length - 1; i >= 0; i--) {
+    const fact = facts[i] as RiskFactInput;
+    if (fact.key === key) return fact;
+  }
+  return undefined;
 }
 
 export const meshRiskAssessExecutor = defineExecutor<RiskAssessInput, RiskAssessOutput>(
@@ -291,16 +413,26 @@ export const meshRiskAssessExecutor = defineExecutor<RiskAssessInput, RiskAssess
 
     const reasons: RiskReason[] = [];
     let totalWeight = 0;
+    let indeterminate = false;
     for (const rule of rules) {
       const fact = findFact(facts, rule.factKey);
       const factFound = fact !== undefined;
-      const matched = factFound && isValidMatcher(rule.matcher) && evaluateMatcher(rule.matcher, fact!.value);
-      if (matched) totalWeight += rule.weight;
+      const valid = isValidMatcher(rule.matcher);
+      const matched =
+        valid &&
+        (rule.matcher.kind === "absent"
+          ? !factFound
+          : factFound && evaluateMatcher(rule.matcher, fact!.value));
+      if (matched) {
+        totalWeight += rule.weight;
+        if (rule.indeterminate === true) indeterminate = true;
+      }
       reasons.push({
         ruleId: rule.ruleId,
         matched,
         weight: rule.weight,
         message: rule.message,
+        ...(rule.indeterminate === true ? { indeterminate: true } : {}),
         evidence: {
           factKey: rule.factKey,
           factFound,
@@ -309,7 +441,7 @@ export const meshRiskAssessExecutor = defineExecutor<RiskAssessInput, RiskAssess
       });
     }
 
-    const level = riskLevelForWeight(totalWeight);
+    const level = riskLevelForWeight(totalWeight, indeterminate);
     const matchedRuleIds = reasons.filter((r) => r.matched).map((r) => r.ruleId);
     const factsOut: FactRecord[] = [
       {
@@ -378,6 +510,7 @@ function requireRules(raw: unknown): RiskRuleConfig[] {
       matcher,
       weight: record.weight,
       message: record.message,
+      ...(record.indeterminate === true ? { indeterminate: true } : {}),
     };
   });
 }
@@ -390,10 +523,12 @@ export function isValidMatcher(value: unknown): value is RiskMatcher {
     case "number_gt":
       return typeof matcher.threshold === "number";
     case "field_equals":
+    case "field_not_equals":
       return typeof matcher.field === "string" && "equals" in matcher;
     case "field_gt":
       return typeof matcher.field === "string" && typeof matcher.threshold === "number";
     case "exists":
+    case "absent":
       return true;
     case "and":
       return Array.isArray(matcher.all) && matcher.all.every((entry) => isValidMatcher(entry) && (entry as RiskMatcher).kind !== "and");

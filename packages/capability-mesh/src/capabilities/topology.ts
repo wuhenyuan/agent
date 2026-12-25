@@ -65,6 +65,7 @@ export const meshTopologyInspectDescriptor: CapabilityDescriptor = {
     concurrency: "exclusive",
   },
   stability: "experimental",
+  allowInPlan: true,
 };
 
 export const meshTopologyInspectExecutor = defineExecutor<TopologyInspectInput, TopologyInspectOutput>(

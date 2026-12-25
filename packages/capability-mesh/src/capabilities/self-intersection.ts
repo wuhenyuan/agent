@@ -86,6 +86,7 @@ export const meshSelfIntersectionCheckDescriptor: CapabilityDescriptor = {
     concurrency: "exclusive",
   },
   stability: "experimental",
+  allowInPlan: true,
 };
 
 export const meshSelfIntersectionCheckExecutor = defineExecutor<

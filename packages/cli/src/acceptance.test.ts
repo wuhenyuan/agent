@@ -3,8 +3,8 @@
  * 说明：
  * - worker 通道为真实子进程派发（node --import tsx），单测耗时主要在进程启动；
  * - A5 的"进程崩溃恢复"以进程内等价场景验证同一套快照语义：
- *   run 中途被取消（解析节点 unknown 终态）→ 新内核实例从同一 SQLite 快照 resume，
- *   已成功节点不重跑、快照输出复用、尾部节点续跑。
+ *   run 中途被取消（解析节点 unknown(cancelled)）→ 新内核实例从同一 SQLite 快照 resume，
+ *   已成功节点不重跑、快照输出复用、被取消节点重置重跑、尾部节点续跑。
  */
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -170,9 +170,11 @@ describe("§12.3 验收", () => {
       expect(report).toBeDefined();
       expect(report["schemaVersion"]).toBe("1");
       expect(report["modelCount"]).toBe(1);
-      expect(report["overallRiskLevel"]).toBe("low"); // 水密立方体：全部检测通过
       const detections = report["detections"] as Array<Record<string, unknown>>;
       expect(detections).toHaveLength(6);
+      // 水密立方体：全部检测成功 → low；thinwall 无 python 依赖时落 unknown → 风险等级必须诚实报告 unknown
+      const thinwall = detections.find((d) => d["capabilityId"] === "mesh.thinwall.inspect");
+      expect(report["overallRiskLevel"]).toBe(thinwall?.["status"] === "succeeded" ? "low" : "unknown");
       for (const d of detections) {
         // thinwall 为 Python Binding（expensive）：本机无 meshfix 源码注入时按 unknown 诚实降级
         const expected = d["capabilityId"] === "mesh.thinwall.inspect"
@@ -493,8 +495,8 @@ describe("§12.3 验收", () => {
 
       // scan 只执行过一次：asset.discovered 事实恰 1 条（阶段 1 产出，阶段 2 复用快照跳过）
       expect(outcome2.facts.filter((f) => f.key === "asset.discovered")).toHaveLength(1);
-      // parse 在阶段 1 被取消（unknown 终态）→ 不重跑、无 triangle_count 事实
-      expect(outcome2.facts.filter((f) => f.key === "mesh.triangle_count")).toHaveLength(0);
+      // parse 在阶段 1 被取消（unknown(cancelled)）→ 取消不是检测结论，resume 时重置 pending 重跑
+      expect(outcome2.facts.filter((f) => f.key === "mesh.triangle_count")).toHaveLength(1);
       // 尾部节点续跑：topology 事实存在，报告产出
       expect(outcome2.facts.some((f) => f.key === "boundary_edges")).toBe(true);
       expect(outcome2.outputs["report"]).toBeDefined();

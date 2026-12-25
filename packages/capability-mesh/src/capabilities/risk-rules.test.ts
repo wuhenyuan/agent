@@ -20,7 +20,7 @@ async function assess(facts: Array<{ key: string; value: unknown }>, rules?: unk
   };
 }
 
-const CLEAN_FACTS = [
+const CLEAN_FACTS: Array<{ key: string; value: unknown }> = [
   { key: "boundary_edges", value: 0 },
   { key: "non_manifold_edges", value: 0 },
   { key: "connected_components", value: 1 },
@@ -28,7 +28,15 @@ const CLEAN_FACTS = [
   { key: "self_intersection", value: { status: "exact", count: 0, checkedPairs: 66 } },
   { key: "manifold_import", value: { status: "succeeded", imported: true } },
   { key: "boolean_difference", value: { status: "succeeded", success: true } },
+  { key: "thin_wall", value: { status: "exact", thinFaces: 0, sampledFaces: 100 } },
 ];
+
+/** 在干净事实基线之上覆盖若干键（避免部分事实测试因缺失 indeterminate 规则命中而永远 unknown） */
+function withClean(overrides: Array<{ key: string; value: unknown }>): Array<{ key: string; value: unknown }> {
+  const map = new Map(CLEAN_FACTS.map((f) => [f.key, f] as const));
+  for (const o of overrides) map.set(o.key, o);
+  return [...map.values()];
+}
 
 describe("mesh.risk.assess 规则逐条命中", () => {
   it("全干净事实 → low，无命中", async () => {
@@ -42,7 +50,7 @@ describe("mesh.risk.assess 规则逐条命中", () => {
   });
 
   it("boundary_edges>0 → weight 1 命中（risk.boundary_edges）", async () => {
-    const { result } = await assess([{ key: "boundary_edges", value: 4 }]);
+    const { result } = await assess(withClean([{ key: "boundary_edges", value: 4 }]));
     if (result.status !== "succeeded") throw new Error(String(result));
     const hit = result.output.reasons.find((r) => r.ruleId === "risk.boundary_edges");
     expect(hit).toMatchObject({ matched: true, weight: 1 });
@@ -51,7 +59,7 @@ describe("mesh.risk.assess 规则逐条命中", () => {
   });
 
   it("non_manifold_edges>0 → weight 2（risk.non_manifold_edges）", async () => {
-    const { result } = await assess([{ key: "non_manifold_edges", value: 1 }]);
+    const { result } = await assess(withClean([{ key: "non_manifold_edges", value: 1 }]));
     if (result.status !== "succeeded") throw new Error(String(result));
     expect(result.output.reasons.find((r) => r.ruleId === "risk.non_manifold_edges")).toMatchObject({
       matched: true,
@@ -71,25 +79,35 @@ describe("mesh.risk.assess 规则逐条命中", () => {
   });
 
   it("self_intersection{status:'exact',count:0} 不命中", async () => {
-    const { result } = await assess([{ key: "self_intersection", value: { status: "exact", count: 0 } }]);
+    const { result } = await assess(withClean([{ key: "self_intersection", value: { status: "exact", count: 0 } }]));
     if (result.status !== "succeeded") throw new Error(String(result));
     expect(result.output.reasons.find((r) => r.ruleId === "risk.self_intersection")?.matched).toBe(false);
     expect(result.output.level).toBe("low");
   });
 
-  it("self_intersection{status:'unknown'} → 命中 unknown 规则（weight 1），不命中 exact 规则", async () => {
-    const { result } = await assess([
+  it("self_intersection{status:'unknown',count:0} → 命中 unknown 规则（weight 1），等级 unknown（不得答 medium/low）", async () => {
+    const { result } = await assess(withClean([
       { key: "self_intersection", value: { status: "unknown", reason: "timeout", count: 0 } },
-    ]);
+    ]));
     if (result.status !== "succeeded") throw new Error(String(result));
     const byId = new Map(result.output.reasons.map((r) => [r.ruleId, r]));
     expect(byId.get("risk.self_intersection")?.matched).toBe(false);
     expect(byId.get("risk.self_intersection_unknown")).toMatchObject({ matched: true, weight: 1 });
-    expect(result.output.level).toBe("medium");
+    expect(result.output.level).toBe("unknown");
+  });
+
+  it("self_intersection{status:'unknown',count>0} → 已确认多处相交按 high（不因 unknown 降级）", async () => {
+    const { result } = await assess(withClean([
+      { key: "self_intersection", value: { status: "unknown", reason: "budget_exceeded", count: 50 } },
+    ]));
+    if (result.status !== "succeeded") throw new Error(String(result));
+    const byId = new Map(result.output.reasons.map((r) => [r.ruleId, r]));
+    expect(byId.get("risk.self_intersection_unknown_with_findings")).toMatchObject({ matched: true, weight: 3 });
+    expect(result.output.level).toBe("high");
   });
 
   it("manifold_import{status:'failed'} → weight 3", async () => {
-    const { result } = await assess([{ key: "manifold_import", value: { status: "failed" } }]);
+    const { result } = await assess(withClean([{ key: "manifold_import", value: { status: "failed" } }]));
     if (result.status !== "succeeded") throw new Error(String(result));
     expect(result.output.reasons.find((r) => r.ruleId === "risk.manifold_import_failed")).toMatchObject({
       matched: true,
@@ -99,7 +117,9 @@ describe("mesh.risk.assess 规则逐条命中", () => {
   });
 
   it("boolean_difference{status:'failed'} → weight 2", async () => {
-    const { result } = await assess([{ key: "boolean_difference", value: { status: "failed" } }]);
+    const { result } = await assess(withClean([
+      { key: "boolean_difference", value: { status: "failed", stage: "difference" } },
+    ]));
     if (result.status !== "succeeded") throw new Error(String(result));
     expect(result.output.reasons.find((r) => r.ruleId === "risk.boolean_difference_failed")).toMatchObject({
       matched: true,
@@ -109,16 +129,51 @@ describe("mesh.risk.assess 规则逐条命中", () => {
   });
 
   it("degenerate_triangles>0 → weight 1", async () => {
-    const { result } = await assess([{ key: "degenerate_triangles", value: 2 }]);
+    const { result } = await assess(withClean([{ key: "degenerate_triangles", value: 2 }]));
     if (result.status !== "succeeded") throw new Error(String(result));
     expect(result.output.reasons.find((r) => r.ruleId === "risk.degenerate_triangles")?.matched).toBe(true);
   });
 
-  it("事实缺失 → 不命中且 evidence 标记 factFound=false", async () => {
+  it("关键事实缺失 → 不得答 low/medium；absent 规则命中且等级 unknown", async () => {
     const { result } = await assess([]);
     if (result.status !== "succeeded") throw new Error(String(result));
-    expect(result.output.level).toBe("low");
-    expect(result.output.reasons.every((r) => r.evidence.factFound === false)).toBe(true);
+    expect(result.output.level).toBe("unknown");
+    const absent = result.output.reasons.filter((r) => r.ruleId.endsWith("_missing"));
+    expect(absent.length).toBeGreaterThan(0);
+    expect(absent.every((r) => r.matched && r.evidence.factFound === false && r.indeterminate === true)).toBe(true);
+    expect(result.output.totalWeight).toBe(0);
+  });
+
+  it("boolean_difference 导入阶段失败不重复计分（由 manifold_import_failed 计 3 分）", async () => {
+    const { result } = await assess(withClean([
+      { key: "manifold_import", value: { status: "failed" } },
+      { key: "boolean_difference", value: { status: "failed", stage: "import" } },
+    ]));
+    if (result.status !== "succeeded") throw new Error(String(result));
+    const byId = new Map(result.output.reasons.map((r) => [r.ruleId, r]));
+    expect(byId.get("risk.boolean_difference_failed")?.matched).toBe(false);
+    expect(result.output.totalWeight).toBe(3);
+    expect(result.output.level).toBe("high");
+  });
+
+  it("同 key 多条事实取最后一条（补充检测结论覆盖主流程）", async () => {
+    const facts = withClean([
+      { key: "thin_wall", value: { status: "exact", thinFaces: 0, sampledFaces: 100 } },
+    ]);
+    facts.push({ key: "thin_wall", value: { status: "exact", thinFaces: 12, sampledFaces: 200 } });
+    const { result } = await assess(facts);
+    if (result.status !== "succeeded") throw new Error(String(result));
+    expect(result.output.reasons.find((r) => r.ruleId === "risk.thin_wall")?.matched).toBe(true);
+    expect(result.output.level).toBe("medium");
+  });
+
+  it("关键检测 unknown（如薄壁无采样）→ 等级 unknown", async () => {
+    const { result } = await assess(withClean([
+      { key: "thin_wall", value: { status: "unknown", thinFaces: 0, sampledFaces: 0 } },
+    ]));
+    if (result.status !== "succeeded") throw new Error(String(result));
+    expect(result.output.reasons.find((r) => r.ruleId === "risk.thin_wall_unknown")?.matched).toBe(true);
+    expect(result.output.level).toBe("unknown");
   });
 });
 
@@ -131,6 +186,12 @@ describe("mesh.risk.assess 等级映射（确定性）", () => {
     [7, "high"],
   ])("累计权重 %i → %s", (weight, level) => {
     expect(riskLevelForWeight(weight)).toBe(level);
+  });
+
+  it("存在 indeterminate 命中且权重 < 3 → unknown", () => {
+    expect(riskLevelForWeight(1, true)).toBe("unknown");
+    expect(riskLevelForWeight(0, true)).toBe("unknown");
+    expect(riskLevelForWeight(3, true)).toBe("high");
   });
 
   it("多条命中叠加：boundary(1) + nonManifold(2) + 退化(1) = 4 → high", async () => {

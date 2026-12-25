@@ -165,7 +165,11 @@ def main() -> int:
     for i, a in enumerate(argv):
         if a == "--meshfix-src" and i + 1 < len(argv):
             meshfix_src = argv[i + 1]
-    os.environ.setdefault("AP_MESHFIX_SRC", meshfix_src or os.environ.get("AP_MESHFIX_SRC", ""))
+    # 显式 --meshfix-src 参数优先于环境变量
+    if meshfix_src:
+        os.environ["AP_MESHFIX_SRC"] = meshfix_src
+    elif "AP_MESHFIX_SRC" not in os.environ:
+        os.environ["AP_MESHFIX_SRC"] = ""
 
     hello_done = False
     pending_cancel = [False]

@@ -62,6 +62,7 @@ export const meshParseDescriptor: CapabilityDescriptor = {
     concurrency: "parallel",
   },
   stability: "experimental",
+  allowInPlan: true,
 };
 
 /** 零面积退化三角形计数（解析后、焊点前的 soup 上统计） */

@@ -72,6 +72,35 @@ describe("findTriangleIntersections", () => {
     expect(stats.intersectionCount).toBe(1);
   });
 
+  it("共面容差按归一化平面距离（5e-6mm 量级噪声不导致漏检）", () => {
+    // 100mm 尺度斜面 A 与位于其内部、沿法向整体偏移 5e-6 的平行面 B（AABB 相交，仅平面距离区分）
+    const p0: [number, number, number] = [0, 0, 0];
+    const p1: [number, number, number] = [100, 0, 10];
+    const p2: [number, number, number] = [0, 100, 20];
+    const u: [number, number, number] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    const v: [number, number, number] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    const n: [number, number, number] = [
+      u[1] * v[2] - u[2] * v[1],
+      u[2] * v[0] - u[0] * v[2],
+      u[0] * v[1] - u[1] * v[0],
+    ];
+    const len = Math.hypot(n[0], n[1], n[2]);
+    const off = 5e-6;
+    const shift: [number, number, number] = [(n[0] / len) * off, (n[1] / len) * off, (n[2] / len) * off];
+    const mix = (a: number, b: number, c: number): [number, number, number] => [
+      p0[0] * a + p1[0] * b + p2[0] * c + shift[0],
+      p0[1] * a + p1[1] * b + p2[1] * c + shift[1],
+      p0[2] * a + p1[2] * b + p2[2] * c + shift[2],
+    ];
+    const triangles: Triangles = [
+      [p0, p1, p2],
+      [mix(0.5, 0.3, 0.2), mix(0.1, 0.5, 0.4), mix(0.2, 0.2, 0.6)],
+    ];
+    const stats = findTriangleIntersections(welded(triangles));
+    expect(stats.status).toBe("exact");
+    expect(stats.intersectionCount).toBe(1);
+  });
+
   it("timeBudgetMs=0（deadline 已过）→ timeout + stopReason=deadline", () => {
     const stats = findTriangleIntersections(welded(DISJOINT_CROSSING_PAIRS_TRIANGLES), {
       deadlineMs: Date.now() - 1,

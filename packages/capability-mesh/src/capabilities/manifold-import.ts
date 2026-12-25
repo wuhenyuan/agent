@@ -70,6 +70,7 @@ export const meshManifoldImportTestDescriptor: CapabilityDescriptor = {
     concurrency: "exclusive",
   },
   stability: "experimental",
+  allowInPlan: true,
 };
 
 interface ManifoldErrorLike {

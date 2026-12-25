@@ -55,4 +55,5 @@ export const thinwallInspectDescriptor: CapabilityDescriptor = {
     concurrency: "exclusive",
   },
   stability: "experimental",
+  allowInPlan: true,
 };

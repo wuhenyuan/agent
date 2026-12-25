@@ -103,15 +103,39 @@ def execute(input: dict | None, ctx) -> dict:
     arbitrations = int(((flags & int(detect.FLAG_ARBITRATED)) != 0).sum())
     no_hit = int((~finite).sum())
     sampled = int(finite.sum())
+    if sampled == 0:
+        ctx.report_progress(percent=100, message="薄壁检测未得出结论：无有效采样面（开放/非闭合网格？）")
+        return {
+            "status": "unknown",
+            "reason": "no_sampled_faces: 0 finite thickness samples",
+            "facts": [
+                {
+                    "subject": model_path,
+                    "key": "thin_wall",
+                    "value": {
+                        "status": "unknown",
+                        "thinFaces": 0,
+                        "sampledFaces": 0,
+                        "thresholdMm": threshold_mm,
+                    },
+                    "evidence": {
+                        "method": "embreex-normal-distance-ray+voxel-arbitration",
+                        "source": "meshfix.detect.ray_thickness (meshFIxer M1)",
+                        "sampleStride": sample_stride,
+                        "noHitFaces": no_hit,
+                    },
+                },
+            ],
+        }
     output = {
         "totalFaces": face_count,
         "sampledFaces": sampled,
         "thresholdMm": threshold_mm,
         "sampleStride": sample_stride,
         "thinFaces": int(thin.sum()),
-        "thinRatio": float(thin.sum() / sampled) if sampled > 0 else None,
-        "minThicknessMm": float(np.nanmin(thickness)) if sampled > 0 else None,
-        "p50ThicknessMm": float(np.nanmedian(thickness)) if sampled > 0 else None,
+        "thinRatio": float(thin.sum() / sampled),
+        "minThicknessMm": float(np.nanmin(thickness)),
+        "p50ThicknessMm": float(np.nanmedian(thickness)),
         "noHitFaces": no_hit,
         "arbitratedFaces": arbitrations,
     }

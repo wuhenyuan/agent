@@ -121,7 +121,12 @@ describe("mesh.boolean.difference_test", () => {
     expect(result.status).toBe("succeeded");
     if (result.status !== "succeeded") return;
     expect(result.output).toEqual({ success: false, errorCategory: "permanent" });
-    expect(result.facts[0]?.value).toEqual({ status: "failed", success: false, errorCategory: "permanent" });
+    expect(result.facts[0]?.value).toEqual({
+      status: "failed",
+      success: false,
+      errorCategory: "permanent",
+      stage: "import",
+    });
     expect(ctx.events.some((e) => e.type === "mesh.detection.failed")).toBe(true);
   });
 
@@ -214,3 +219,26 @@ function makeFakeManifoldModule() {
   };
   return Object.assign(module, { state }) as ManifoldModule & { state: typeof state };
 }
+
+describe("mesh.boolean.difference_test 资源类异常回归", () => {
+  it("非 Manifold 异常（资源/崩溃）→ unknown 而非确定性 failed 事实", async () => {
+    const module = {
+      Manifold: class {
+        constructor() {
+          throw new Error("wasm memory exhausted");
+        }
+      },
+      Mesh: class {
+        numProp = 3;
+        vertProperties = new Float32Array(0);
+        triVerts = new Uint32Array(0);
+      },
+    } as unknown as ManifoldModule;
+    setManifoldLoaderForTests(async () => module);
+    const result = await meshBooleanDifferenceTestExecutor.execute({ modelPath: CUBE }, contextWith());
+    expect(result.status).toBe("unknown");
+    if (result.status !== "unknown") return;
+    expect(result.reason).toContain("resource_error");
+    expect(result.facts[0]?.value).toMatchObject({ status: "unknown" });
+  });
+});

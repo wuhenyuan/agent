@@ -160,20 +160,28 @@ export function trianglesIntersect(
   const b2 = vertexOf(positions, indices, triB, 2);
 
   const n1 = cross(sub(a1, a0), sub(a2, a0));
-  const d1 = dot(n1, a0);
-  const distBToPlaneA = [dot(n1, b0) - d1, dot(n1, b1) - d1, dot(n1, b2) - d1];
-
   const n2 = cross(sub(b1, b0), sub(b2, b0));
-  const d2 = dot(n2, b0);
-  const distAToPlaneB = [dot(n2, a0) - d2, dot(n2, a1) - d2, dot(n2, a2) - d2];
+  const len1 = Math.hypot(n1[0]!, n1[1]!, n1[2]!);
+  const len2 = Math.hypot(n2[0]!, n2[1]!, n2[2]!);
+  // 退化三角形（法向量为零）无法定义平面，不报告相交
+  if (len1 <= 0 || len2 <= 0) return false;
+  // 单位法向量：平面距离除以 |n| 后才是有长度量纲的几何距离（旧实现与未归一化点积比较，等效容差 ~1e-11mm）
+  const u1: Vec3 = [n1[0]! / len1, n1[1]! / len1, n1[2]! / len1];
+  const u2: Vec3 = [n2[0]! / len2, n2[1]! / len2, n2[2]! / len2];
+  const d1 = dot(u1, a0);
+  const distBToPlaneA = [dot(u1, b0) - d1, dot(u1, b1) - d1, dot(u1, b2) - d1];
+  const d2 = dot(u2, b0);
+  const distAToPlaneB = [dot(u2, a0) - d2, dot(u2, a1) - d2, dot(u2, a2) - d2];
 
-  // 尺度相关容差：坐标为 mm 量级，用相对量级避免固定绝对值误判
+  // 尺度相关容差（长度单位，mm 量级模型约 1e-3mm，与 float32 噪声/焊点容差同量级；
+  // 2D 判定用面积量纲单独给更小容差）
   const scale = Math.max(
     1,
     maxAbs(a0), maxAbs(a1), maxAbs(a2),
     maxAbs(b0), maxAbs(b1), maxAbs(b2),
   );
-  const eps = 1e-9 * scale;
+  const eps = Math.max(1e-5 * scale, 1e-6);
+  const eps2d = 1e-9 * scale;
 
   if (allStrictlyOneSide(distAToPlaneB, eps)) return false;
   if (allStrictlyOneSide(distBToPlaneA, eps)) return false;
@@ -181,11 +189,11 @@ export function trianglesIntersect(
   const aCoplanarWithB = allWithin(distAToPlaneB, eps);
   const bCoplanarWithA = allWithin(distBToPlaneA, eps);
   if (aCoplanarWithB && bCoplanarWithA) {
-    return coplanarTrianglesIntersect(a0, a1, a2, b0, b1, b2, dominantAxis(n1), eps);
+    return coplanarTrianglesIntersect(a0, a1, a2, b0, b1, b2, dominantAxis(n1), eps2d);
   }
 
-  const dir = cross(n1, n2);
-  if (maxAbs(dir) <= eps) {
+  const dir = cross(u1, u2);
+  if (maxAbs(dir) <= 1e-9) {
     // 平行且不共面 → 不相交
     return false;
   }

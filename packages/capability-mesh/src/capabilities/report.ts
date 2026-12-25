@@ -30,7 +30,10 @@ export interface ReportRisk {
 
 export interface ReportInput {
   runLabel: string;
+  /** 实际评估的模型（V1 单模型：取扫描清单首个） */
   models: string[];
+  /** 扫描到但未评估的模型清单（V1 单模型限制的诚实披露） */
+  unevaluatedModels?: string[];
   detections: ReportDetection[];
   riskResults: ReportRisk[];
   generatedAt: string;
@@ -42,6 +45,8 @@ export interface DeterministicReport {
   generatedAt: string;
   models: string[];
   modelCount: number;
+  /** 扫描到但未评估的模型清单（无则不出现） */
+  unevaluatedModels?: string[];
   /** 逐检测项原始结果（原样呈现，不做加工） */
   detections: ReportDetection[];
   statusCounts: Record<DetectionStatus, number>;
@@ -61,7 +66,7 @@ export interface DeterministicReport {
   };
 }
 
-const LEVEL_SEVERITY: Record<RiskLevel, number> = { low: 0, medium: 1, high: 2 };
+const LEVEL_SEVERITY: Record<RiskLevel, number> = { low: 0, unknown: 1, medium: 2, high: 3 };
 
 export const reportGenerateDescriptor: CapabilityDescriptor = {
   id: REPORT_GENERATE_ID,
@@ -77,6 +82,7 @@ export const reportGenerateDescriptor: CapabilityDescriptor = {
     properties: {
       runLabel: { type: "string" },
       models: { type: "array", items: { type: "string" } },
+      unevaluatedModels: { type: "array", items: { type: "string" } },
       detections: {
         type: "array",
         items: {
@@ -98,7 +104,7 @@ export const reportGenerateDescriptor: CapabilityDescriptor = {
           type: "object",
           properties: {
             subject: { type: "string" },
-            level: { enum: ["low", "medium", "high"] },
+            level: { enum: ["low", "medium", "high", "unknown"] },
             reasons: {
               type: "array",
               items: {
@@ -108,6 +114,7 @@ export const reportGenerateDescriptor: CapabilityDescriptor = {
                   matched: { type: "boolean" },
                   weight: { type: "number", minimum: 0 },
                   message: { type: "string" },
+                  indeterminate: { type: "boolean" },
                   evidence: { type: "object" },
                 },
                 required: ["ruleId", "matched", "weight", "evidence"],
@@ -132,6 +139,7 @@ export const reportGenerateDescriptor: CapabilityDescriptor = {
       generatedAt: { type: "string" },
       models: { type: "array", items: { type: "string" } },
       modelCount: { type: "number", minimum: 0 },
+      unevaluatedModels: { type: "array", items: { type: "string" } },
       detections: { type: "array", items: { type: "object" } },
       statusCounts: { type: "object" },
       unresolvedDetections: { type: "array", items: { type: "object" } },
@@ -175,6 +183,10 @@ export const reportGenerateExecutor = defineExecutor<ReportInput, DeterministicR
     const runLabel = stringField(REPORT_GENERATE_ID, args, "runLabel");
     const generatedAt = stringField(REPORT_GENERATE_ID, args, "generatedAt");
     const models = stringArray(args.models, "models");
+    const unevaluatedModels =
+      args.unevaluatedModels === undefined
+        ? undefined
+        : stringArray(args.unevaluatedModels, "unevaluatedModels");
     const detections = detectionRows(args.detections);
     const riskResults = riskRows(args.riskResults);
 
@@ -221,6 +233,9 @@ export const reportGenerateExecutor = defineExecutor<ReportInput, DeterministicR
       generatedAt,
       models,
       modelCount: models.length,
+      ...(unevaluatedModels !== undefined && unevaluatedModels.length > 0
+        ? { unevaluatedModels }
+        : {}),
       detections,
       statusCounts,
       unresolvedDetections,
@@ -289,7 +304,7 @@ function riskRows(value: unknown): ReportRisk[] {
     if (entry === null || typeof entry !== "object") throw new Error("report.generate: riskResults 项必须是对象");
     const record = entry as Record<string, unknown>;
     if (typeof record.subject !== "string") throw new Error("report.generate: riskResults 项.subject 必须是字符串");
-    if (record.level !== "low" && record.level !== "medium" && record.level !== "high") {
+    if (record.level !== "low" && record.level !== "medium" && record.level !== "high" && record.level !== "unknown") {
       throw new Error("report.generate: riskResults 项.level 非法");
     }
     if (!Array.isArray(record.reasons)) throw new Error("report.generate: riskResults 项.reasons 必须是数组");
@@ -305,6 +320,7 @@ function riskRows(value: unknown): ReportRisk[] {
         matched: r.matched,
         weight: r.weight,
         message: typeof r.message === "string" ? r.message : "",
+        ...(r.indeterminate === true ? { indeterminate: true } : {}),
         evidence: r.evidence as RiskReason["evidence"],
       };
     });
