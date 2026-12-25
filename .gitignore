@@ -5,3 +5,6 @@ dist/
 tmp/
 *.tsbuildinfo
 .agent-platform/
+
+__pycache__/
+*.pyc
