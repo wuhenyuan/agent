@@ -27,5 +27,5 @@ npm test
 入口示例（V1 验收路径见规范 §12）：
 
 ```bash
-npm run cli -- assess --dir models/ --workflow mesh-assessment
+npm run cli -- assess --dir models/
 ```

@@ -118,7 +118,7 @@ Capability
 | D8 | LLM 可替换 | LLM 封装在 ModelPort 后，厂商实现是 Adapter；模型原始响应不作为可信业务结果 |
 | D9 | 补充检测边界 | LLM 输出**结构化检测计划**，由 Workflow 校验后执行；不直接调用 Capability |
 | D10 | 规划时机 | 两者都支持：Workflow 前初始规划 + 执行中动态调整；后者受 Workflow 定义和 Policy 约束 |
-| D11 | 内核技术栈 | TypeScript（Node 22 LTS）；Python/Native 进程外 Adapter，WASM 进程内 Worker（§11） |
+| D11 | 内核技术栈 | TypeScript（Node 24 LTS，node:sqlite 内置）；Python/Native 进程外 Adapter，WASM 进程内 Worker（§11） |
 | D12 | 状态持久化 | SQLite 嵌入式单文件库，事件追加写（§6.6） |
 | D13 | 契约语言 | 核心领域契约以 TypeScript 定义；跨进程传输使用版本化、语言无关协议，禁止直接传递 TS 对象 |
 | D14 | 大数据传递 | 大型网格数据经 Artifact Reference 传递，不经过 JSON 序列化传输 |
@@ -426,7 +426,7 @@ interface PlanStep {
 
 - 只有 Workflow 定义中显式声明的 PlanGateNode 允许接收执行中提议；其余节点一律确定性；
 - LLM 提议不能修改/删除已完成的节点，不能移除门禁类节点（如风险判定、报告生成）；
-- 补充轮数上限（V1 默认 `maxSupplementRounds = 3`）。轮数语义：**每次 gate 访问执行一轮"提议→校验→补充"**，`supplementRounds` 跨 gate 访问（含 resume 重入）累计，达到上限后不再调模型、直接走 defaultBranch；建议把 propose 节点放在 gate→目标 的路由死区，只由 gate 执行（避免线性流与 gate 重复询问模型）；
+- 补充轮数上限（V1 实现为**单轮**：`maxSupplementRounds` 运行时钳制为 1；多轮/回边重入留待后续版本）。轮数语义：**每次 gate 访问执行一轮"提议→校验→补充"**，已接受计划持久化在 decision 明细中（`plan.accepted` 含 `round` 与完整 `plan`），resume 时重放未完成步骤而不重新询问模型；建议把 propose 节点放在 gate→目标 的路由死区，只由 gate 执行（避免线性流与 gate 重复询问模型）；
 - 补充步骤消耗统一预算，超预算即止；
 - 计划展开后的子步骤仍是普通 CapabilityNode，享受同样的状态、事件、重试与观测；
 - ref 语法内置（input / nodes.<n>.output / facts:<s>#<k>），组合根可经 **refSources 扩展点**注入额外输出源（provider 收到 run 只读视图）——机制领域无关，领域投影留在组合根，内核不感知领域。
@@ -804,6 +804,28 @@ V1 内核以以下纵切面验收。**切面覆盖全部七个内核组件**。
 | Q6 | Desktop 入口技术（Tauri / Electron） | 远期，CLI/API 先行 |
 
 ---
+
+## 14. 实现状态矩阵（V1 修复后，2026-12-24）
+
+| 规范条目 | 实际状态 | 说明 |
+|---|---|---|
+| §6.8 Policy 评估点 | 已强化 | `PolicyRule.points` 可选；缺省按 subject 形态 fail-closed 推导（capability→仅 capability.dispatch，不含 fs.open）。G3 必须显式 `points:["fs.open"]` |
+| §6.6 LLM 写通道 | 已强化 | 能力描述符 `allowInPlan`（缺省 false）：仅显式声明为 true 的检测能力进入 plan/propose 目录并通过校验链存在性检查；风险/报告能力不对 LLM 开放 |
+| §6.8 G2/G1 一致 | 已强化 | 计划校验链第③步对每步干跑 `capability.dispatch`，被拒则计划阶段拒绝 |
+| §6.5 PlanGate 多轮 | 简化 | V1 单轮（`maxSupplementRounds` 运行时钳制为 1）；已接受计划持久化并在 resume 重放 |
+| §6.3 Tool 调用路径 | 未实现 | V1 仅结构化计划通道；`toolDefinitions`/`toolCalls` 不被内核处理 |
+| §12.2 第 1 步初始规划 / 第 5 步 DecisionNode 分支 | 未实现 | 主流程无独立 plan 节点与 DecisionNode 分支 |
+| §6.4 预算 | 部分实现 | `maxModelCalls` 已支持；剩余 token 作为 `costBudget` 下传并由适配器限制 `max_tokens`；失败但返回 usage 的调用同样计费；预算剩余量随快照持久化，resume 续算 |
+| §6.4 超时重试 | 未实现 | AgentNode 无重试策略字段；超时直接降级 |
+| §6.6 事件重放恢复 | 部分实现 | 恢复 = 快照 + facts/annotations/decisions 回读 + 去重表（await 重建）+ 预算剩余量；`unknown(cancelled)` 节点 resume 重置 pending |
+| §6.1 resource 类降参重试 | 未实现 | 重试仅 transient + idempotent |
+| D14 ArtifactRef | 只有契约 | 无真实能力使用 `ctx.storage` 做跨进程大产物传递 |
+| §8.3 fallback_workflow | 未实现 | 内核按 skip 处理，入口无实现 |
+| §12.1 多模型评估 | 单模型 | V1 只评估扫描清单首个模型；报告 `models` 只列实际评估对象，其余在 `unevaluatedModels` 披露 |
+| §12.1 .glb | 扫描列出但不支持解析 | `mesh.parse` 对 .glb 按 `UNSUPPORTED_MODEL_FORMAT` 如实拒绝；目录内 .glb 排在首个时整条检测链会失败，后续版本补齐解析器 |
+| §12.1 自相交性能 | 未实现空间索引 | 仍为 O(T²) + AABB 预筛（预算只计未共享顶点的对）；真实规模模型会落 unknown，风险规则已如实反映 |
+| §12.1 风险等级 | 已扩展 | `RiskLevel` 新增 `unknown`；关键事实 unknown/缺失命中 indeterminate 规则时等级为 unknown（除非已有 ≥3 权重的确认发现） |
+| §6.8 副作用默认拒绝 / 超预算 require_approval | 仅靠策略配置 | 基线策略无 `require_approval` 规则，超预算落 deny |
 
 ## 附：术语中英对照
 
