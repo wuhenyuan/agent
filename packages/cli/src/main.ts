@@ -172,24 +172,31 @@ function parseArgs(argv: readonly string[]): CliArgs {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
+    const valueOf = (flag: string): string => {
+      const v = argv[++i];
+      if (v === undefined || v === "" || v.startsWith("--")) {
+        throw new Error(`${flag} 缺少参数值（用法见文件头注释）`);
+      }
+      return v;
+    };
     switch (a) {
       case "--dir":
-        args.dir = argv[++i] as string;
+        args.dir = valueOf(a);
         break;
       case "--db":
-        args.db = argv[++i] as string;
+        args.db = valueOf(a);
         break;
       case "--out":
-        args.out = argv[++i] as string;
+        args.out = valueOf(a);
         break;
       case "--resume":
-        args.resume = argv[++i] as string;
+        args.resume = valueOf(a);
         break;
       case "--unavailable-model":
         args.unavailableModel = true;
         break;
       case "--model": {
-        const v = argv[++i] as string;
+        const v = valueOf(a);
         if (v !== "fake" && v !== "anthropic" && v !== "none") {
           throw new Error(`--model 仅支持 fake | anthropic | none，收到 "${v}"`);
         }
@@ -197,13 +204,13 @@ function parseArgs(argv: readonly string[]): CliArgs {
         break;
       }
       case "--model-name":
-        args.modelName = argv[++i] as string;
+        args.modelName = valueOf(a);
         break;
       case "--model-quick":
-        args.modelQuick = argv[++i] as string;
+        args.modelQuick = valueOf(a);
         break;
       case "--meshfix-src":
-        args.meshfixSrc = argv[++i] as string;
+        args.meshfixSrc = valueOf(a);
         break;
       default:
         throw new Error(`未知参数：${a}（用法见文件头注释）`);
@@ -217,7 +224,12 @@ function parseArgs(argv: readonly string[]): CliArgs {
 const DEFAULT_QUICK_MODEL = "glm-5.2";
 
 function buildAnthropicModelPort(args: CliArgs, model: string | undefined): ModelPort {
-  return new AnthropicModelPort({ model });
+  return new AnthropicModelPort({
+    model,
+    trace: AGENT_TRACE
+      ? (msg) => process.stderr.write(`[trace][anthropic] ${msg}\n`)
+      : undefined,
+  });
 }
 
 /** 模型装配（D8）：none→全部不可用（降级验证）；fake→脚本化；anthropic→分级（deep 思考档 + quick 非思考档） */
@@ -287,6 +299,7 @@ export async function runAssess(args: CliArgs): Promise<number> {
   registerMeshCapabilities(registry, { meshfixSrc: args.meshfixSrc });
 
   const storage = new SqliteStoragePort(nodePath.resolve(args.db));
+  try {
   const sink = new JsonlObservabilitySink(
     nodePath.join(nodePath.dirname(nodePath.resolve(args.db)), "obs"),
     { mirrorConsole: AGENT_TRACE },
@@ -308,12 +321,13 @@ export async function runAssess(args: CliArgs): Promise<number> {
     sink,
     // 领域投影在组合根装配（内核不感知 mesh）：facts / report_input 伪输出键
     refSources: meshRefSources(registry),
-    // 流式增量实时回显（AGENT_TRACE 时启用；内核仅在该回调存在时才走 SSE 流式）
-    onModelStreamDelta: AGENT_TRACE
-      ? (delta) => {
-          process.stderr.write(`[trace][stream:${delta.node}] ${delta.kind}: ${delta.text}`);
-        }
-      : undefined,
+    // 流式增量实时回显：始终启用流式路径（trace 开关注只影响回显，不切换适配器调用路径）
+    onModelStreamDelta: (delta) => {
+      if (AGENT_TRACE) {
+        process.stderr.write(`[trace][stream:${delta.node}] ${delta.kind}: ${delta.text}`);
+      }
+    },
+    trace: AGENT_TRACE ? (msg) => process.stderr.write(`[trace][kernel] ${msg}\n`) : undefined,
     approval: async (req) => {
       const rl = createInterface({ input: process.stdin, output: process.stderr });
       const answer = await rl.question(
@@ -398,8 +412,10 @@ export async function runAssess(args: CliArgs): Promise<number> {
       `report: ${nodePath.resolve(args.out)}`,
     ].join("\n") + "\n",
   );
-  storage.close();
   return exitCodeFor(outcome.status);
+  } finally {
+    storage.close();
+  }
 }
 
 async function main(): Promise<number> {

@@ -43,12 +43,23 @@ function majorVersion(version: string): string {
 
 let stdoutBroken = false;
 
-function writeEnvelope(envelope: IpcEnvelope): void {
-  if (stdoutBroken) return;
+type WriteOutcome = "ok" | "unserializable" | "broken";
+
+function writeEnvelope(envelope: IpcEnvelope): WriteOutcome {
+  if (stdoutBroken) return "broken";
+  // 序列化与写管道分离：BigInt/循环引用等序列化失败不能误当成"管道已断"而吞掉后续帧
+  let line: string;
   try {
-    process.stdout.write(`${JSON.stringify(envelope)}\n`);
+    line = `${JSON.stringify(envelope)}\n`;
+  } catch {
+    return "unserializable";
+  }
+  try {
+    process.stdout.write(line);
+    return "ok";
   } catch {
     stdoutBroken = true; // 父进程已关闭管道，静默降级为纯执行
+    return "broken";
   }
 }
 
@@ -57,12 +68,29 @@ function writeReply(
   kind: IpcEnvelope["kind"],
   payload: unknown,
 ): void {
-  writeEnvelope({
+  const outcome = writeEnvelope({
     protocolVersion: request.protocolVersion,
     kind,
     requestId: request.requestId,
     payload,
   });
+  if (outcome === "unserializable" && kind === "result") {
+    // 输出不可序列化是执行器缺陷（permanent），回类型化 failed 而不是让宿主等到超时
+    writeEnvelope({
+      protocolVersion: request.protocolVersion,
+      kind: "result",
+      requestId: request.requestId,
+      payload: {
+        status: "failed",
+        error: {
+          code: "OUTPUT_NOT_SERIALIZABLE",
+          category: "permanent",
+          retryable: false,
+          message: "executor result is not JSON-serializable",
+        },
+      },
+    });
+  }
 }
 
 function logLine(level: string, runId: string, nodeId: string, message: string, data?: Record<string, unknown>): void {

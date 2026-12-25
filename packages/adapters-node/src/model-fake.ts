@@ -7,6 +7,7 @@
 import {
   ModelPortError,
   type ModelPort,
+  type SchemaIssue,
   type ModelRequest,
   type ModelResponse,
   type ModelStreamEvent,
@@ -84,9 +85,10 @@ export class FakeModelPort implements ModelPort {
     };
   }
 
-  /** stream 为可选契约方法，测试替身不提供 */
-  stream?(_request: ModelRequest): AsyncIterable<ModelStreamEvent> {
-    throw new ModelPortError("unavailable", `${this.modelId}: stream() is not implemented`);
+  /** 流式契约：测试替身不产出增量，直接以 done 交付与 generate 相同的结果 */
+  async *stream(request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+    const response = await this.generate(request);
+    yield { type: "done", response };
   }
 }
 
@@ -122,7 +124,7 @@ export function failTimeout(): FakeModelScript {
  */
 export function invalidThenValid(
   validObj: unknown,
-  options?: { invalidRaw?: string; validationErrors?: string[] },
+  options?: { invalidRaw?: string; validationErrors?: Array<SchemaIssue | string> },
 ): FakeModelScript {
   let calls = 0;
   return {
@@ -135,9 +137,13 @@ export function invalidThenValid(
           {
             raw: options?.invalidRaw ?? '{"unexpected":',
             validationErrors:
-              options?.validationErrors ?? [
+              (options?.validationErrors ?? [
                 "structuredOutput does not match schema (fake injected)",
-              ],
+              ]).map((issue) =>
+                typeof issue === "string"
+                  ? { path: "(root)", message: issue }
+                  : issue,
+              ),
           },
         );
       }

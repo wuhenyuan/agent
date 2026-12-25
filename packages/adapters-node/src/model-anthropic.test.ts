@@ -218,12 +218,12 @@ describe("AnthropicModelPort", () => {
     ).rejects.toMatchObject({ kind: "invalid_output", name: "ModelPortError" });
   });
 
-  it("HTTP 401 → unavailable；网络错误 → unavailable；AbortSignal 超时 → timeout", async () => {
+  it("HTTP 401 → config（配置类错误不当作临时不可用）；网络错误 → unavailable；AbortSignal 超时 → timeout", async () => {
     const { fetchImpl } = capturedFetch(401, { error: { message: "bad token" } });
     const port = new AnthropicModelPort({ authToken: "bad", fetchImpl });
     await expect(
       port.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 5000 }),
-    ).rejects.toMatchObject({ kind: "unavailable" });
+    ).rejects.toMatchObject({ kind: "config" });
 
     const failing = (async () => {
       throw new Error("ECONNREFUSED");
@@ -268,5 +268,87 @@ describe("AnthropicModelPort", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(ModelPortError);
     }
+  });
+});
+
+describe("AnthropicModelPort 修复回归（预算/截断/错误分类/完整回喂）", () => {
+  it("costBudget.maxTokens 限制请求 max_tokens；额度为 0 → budget 且不发请求", async () => {
+    const { fetchImpl, calls } = capturedFetch();
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    await port.generate({
+      messages: [{ role: "user", content: "x" }],
+      timeoutMs: 5000,
+      maxTokens: 5000,
+      costBudget: { maxTokens: 100 },
+    });
+    const body = JSON.parse(String(calls[0]?.init.body)) as { max_tokens: number };
+    expect(body.max_tokens).toBe(100);
+
+    const { fetchImpl: fetch2, calls: calls2 } = capturedFetch();
+    const port2 = new AnthropicModelPort({ authToken: "t", fetchImpl: fetch2 });
+    await expect(
+      port2.generate({
+        messages: [{ role: "user", content: "x" }],
+        timeoutMs: 5000,
+        costBudget: { maxTokens: 0 },
+      }),
+    ).rejects.toMatchObject({ kind: "budget" });
+    expect(calls2).toHaveLength(0);
+  });
+
+  it("结构化输出下 stop_reason=max_tokens → invalid_output（携带 usage 与完整正文）", async () => {
+    const longText = "x".repeat(1500);
+    const { fetchImpl } = capturedFetch(200, {
+      model: "m",
+      content: [{ type: "text", text: longText }],
+      usage: { input_tokens: 30, output_tokens: 8192 },
+      stop_reason: "max_tokens",
+    });
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    const err = await port
+      .generate({
+        messages: [{ role: "user", content: "x" }],
+        structuredOutputSchema: SCHEMA,
+        timeoutMs: 5000,
+      })
+      .catch((e: unknown) => e) as ModelPortError;
+    expect(err.kind).toBe("invalid_output");
+    expect(err.detail).toMatchObject({
+      raw: longText,
+      usage: { inputTokens: 30, outputTokens: 8192 },
+    });
+  });
+
+  it("200 但响应体为 HTML（非 JSON content-type）→ unavailable，而非 invalid_output", async () => {
+    const fetchImpl = (async () =>
+      new Response("<html>gateway</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })) as unknown as typeof fetch;
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    await expect(
+      port.generate({ messages: [{ role: "user", content: "x" }], timeoutMs: 5000 }),
+    ).rejects.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("schema 预校验失败回喂完整模型正文（不截断）", async () => {
+    const longText = `{"summary": 42, "pad": "${"y".repeat(1200)}"}`;
+    const { fetchImpl } = capturedFetch(200, {
+      model: "m",
+      content: [{ type: "text", text: longText }],
+      usage: { input_tokens: 10, output_tokens: 20 },
+      stop_reason: "end_turn",
+    });
+    const port = new AnthropicModelPort({ authToken: "t", fetchImpl });
+    const err = await port
+      .generate({
+        messages: [{ role: "user", content: "x" }],
+        structuredOutputSchema: SCHEMA,
+        timeoutMs: 5000,
+      })
+      .catch((e: unknown) => e) as ModelPortError;
+    expect(err.kind).toBe("invalid_output");
+    expect((err.detail as { raw: string }).raw).toBe(longText);
+    expect((err.detail as { raw: string }).raw.length).toBeGreaterThan(1200);
   });
 });

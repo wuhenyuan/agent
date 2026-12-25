@@ -83,7 +83,7 @@ describe("FakeModelPort", () => {
     expect(invalid.kind).toBe("invalid_output");
     expect(invalid.detail).toMatchObject({
       raw: expect.any(String),
-      validationErrors: [expect.any(String)],
+      validationErrors: [{ path: "(root)", message: expect.any(String) }],
     });
 
     const second = await model.generate(makeRequest());
@@ -96,7 +96,13 @@ describe("FakeModelPort", () => {
       invalidThenValid({ ok: true }, { invalidRaw: "NOT_JSON", validationErrors: ["e1", "e2"] }),
     ]);
     const err = await model.generate(makeRequest()).catch((err: unknown) => err) as ModelPortError;
-    expect(err.detail).toEqual({ raw: "NOT_JSON", validationErrors: ["e1", "e2"] });
+    expect(err.detail).toEqual({
+      raw: "NOT_JSON",
+      validationErrors: [
+        { path: "(root)", message: "e1" },
+        { path: "(root)", message: "e2" },
+      ],
+    });
   });
 
   it("fakeStructuredOutput 原样返回 structuredOutput", async () => {
