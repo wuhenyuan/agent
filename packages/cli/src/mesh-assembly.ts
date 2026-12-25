@@ -37,6 +37,21 @@ export function applyModelRef(def: WorkflowDefinition, modelRef: string): void {
   }
 }
 
+/** workflow 是数据：按节点档位覆写 modelRef——推理型节点（interpret/propose/plan）→ deep 档（思考模型），
+ *  生成型节点（compose）→ quick 档。quick 档必须选非思考模型（网关实测 glm-5.2 think=0，~1.8s），
+ *  从根上消除生成型节点的思考失控风险（2026-12-23 网关探测：thinking 预算参数不被网关执行）。 */
+export function applyModelTiers(
+  def: WorkflowDefinition,
+  tiers: { deep: string; quick: string },
+): void {
+  for (const node of Object.values(def.nodes)) {
+    if (node.kind !== "agent") continue;
+    const reasoning =
+      node.agentKind === "interpret" || node.agentKind === "propose" || node.agentKind === "plan";
+    node.modelRef = reasoning ? tiers.deep : tiers.quick;
+  }
+}
+
 function summarize(
   node: string,
   status: string,

@@ -21,6 +21,18 @@ import type {
 } from "@agent-platform/contracts";
 import { ModelPortError, validateJsonSchema } from "@agent-platform/contracts";
 
+// ---- 调试埋点：AGENT_TRACE=1 时把调用细节写到 stderr（仅诊断用，不改变任何行为） ----
+function trace(msg: string): void {
+  const flag = process.env["AGENT_TRACE"];
+  if (flag === "1" || flag === "true") {
+    process.stderr.write(`[trace][anthropic] ${msg}\n`);
+  }
+}
+
+function truncate(s: string, max = 2000): string {
+  return s.length > max ? `${s.slice(0, max)}…(+${s.length - max} chars)` : s;
+}
+
 const FORCED_TOOL_NAME = "structured_output";
 const DEFAULT_MODEL = "claude-sonnet-5-5";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -45,6 +57,8 @@ export interface AnthropicModelPortOptions {
 interface AnthropicContentBlock {
   type: string;
   text?: string;
+  /** SSE 流式累积的思考文本（仅 stream 路径使用） */
+  thinking?: string;
   name?: string;
   input?: unknown;
 }
@@ -101,7 +115,10 @@ export function resolveAnthropicOptions(
     model,
     authToken,
     apiKey,
-    maxTokens: options.maxTokens ?? 4096,
+    // 思考型模型的 thinking 与正文共享 max_tokens：4096 会被 thinking 挤爆，
+    // 工具入参 JSON 截断 → schema 校验失败（2026-12-22 trace 实测 3/3 首试撞墙）。
+    // 上限抬高不增加成本——模型写完即停，max_tokens 只是上限不是目标值。
+    maxTokens: options.maxTokens ?? 8192,
     fetchImpl: options.fetchImpl ?? fetch,
   };
 }
@@ -130,6 +147,13 @@ export class AnthropicModelPort implements ModelPort {
     if (authToken !== undefined) headers["authorization"] = `Bearer ${authToken}`;
     else if (apiKey !== undefined) headers["x-api-key"] = apiKey;
 
+    trace(
+      `→ POST ${baseUrl}/v1/messages model=${model} auth=${authToken !== undefined ? "Bearer" : "x-api-key"} ` +
+        `messages=${request.messages.length} tools=${(request.toolDefinitions ?? []).length} ` +
+        `schema=${request.structuredOutputSchema !== undefined ? "有(强制工具)" : "无"} maxTokens=${body["max_tokens"]} timeout=${request.timeoutMs}ms`,
+    );
+    trace(`   请求体: ${truncate(JSON.stringify(body), 3000)}`);
+
     let response: Response;
     try {
       response = await fetchImpl(`${baseUrl}/v1/messages`, {
@@ -140,20 +164,24 @@ export class AnthropicModelPort implements ModelPort {
       });
     } catch (err) {
       if (err instanceof Error && err.name === "TimeoutError") {
+        trace(`✗ 请求异常: TimeoutError（${request.timeoutMs}ms 超时）`);
         throw new ModelPortError("timeout", `anthropic: request timed out after ${request.timeoutMs}ms`);
       }
+      trace(`✗ 请求异常: ${err instanceof Error ? err.message : String(err)}`);
       throw new ModelPortError(
         "unavailable",
         `anthropic: request failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
 
+    trace(`← HTTP ${response.status} ${response.statusText}`);
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
+      const errText = await response.text().catch(() => "");
+      trace(`✗ HTTP 错误响应体: ${truncate(errText, 500)}`);
       throw new ModelPortError(
         "unavailable",
         `anthropic: HTTP ${response.status} ${response.statusText}`,
-        { status: response.status, body: text.slice(0, 500) },
+        { status: response.status, body: errText.slice(0, 500) },
       );
     }
 
@@ -167,10 +195,24 @@ export class AnthropicModelPort implements ModelPort {
         { raw: String(err) },
       );
     }
+    return this.toModelResponse(raw, request, model);
+  }
 
+  /** 解析 Anthropic 响应为 ModelResponse（强制工具判定 + adapter 侧 schema 预校验）。generate 与 stream 共用。 */
+  private toModelResponse(
+    raw: AnthropicResponse,
+    request: ModelRequest,
+    model: string,
+  ): ModelResponse {
     const blocks = raw.content ?? [];
     const textParts = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "");
     const toolUses = blocks.filter((b) => b.type === "tool_use");
+    trace(
+      `   解析: model=${raw.model ?? "?"} stopReason=${raw.stop_reason} ` +
+        `usage=in:${raw.usage?.input_tokens ?? 0}/out:${raw.usage?.output_tokens ?? 0} ` +
+        `blocks=[${blocks.map((b) => b.type).join(",")}] textChars=${textParts.join("\n").length} ` +
+        `toolUse=[${toolUses.map((b) => b.name).join(",")}]`,
+    );
 
     // 结构化输出判定：优先取强制工具入参；未调工具时回退解析纯文本 JSON（弱模型兼容路径）。
     // 两条路径统一过契约层校验器（§6.4：structuredOutput 必须过 schema 才有效；
@@ -181,7 +223,11 @@ export class AnthropicModelPort implements ModelPort {
       const text = textParts.join("\n");
       const candidate =
         forced !== undefined ? forced.input : parseTextJsonCandidate(text);
+      trace(
+        `   结构化输出来源: ${forced !== undefined ? "强制工具 structured_output 入参" : "纯文本 JSON 回退解析（弱模型兼容路径）"}`,
+      );
       if (candidate === undefined) {
+        trace("✗ 既无强制工具调用、纯文本也解析不出 JSON → invalid_output");
         throw new ModelPortError(
           "invalid_output",
           "anthropic: forced structured_output tool was not invoked and content is not a JSON object",
@@ -189,6 +235,9 @@ export class AnthropicModelPort implements ModelPort {
         );
       }
       const issues = validateJsonSchema(request.structuredOutputSchema, candidate);
+      trace(
+        `   adapter 侧 schema 预校验: ${issues.length === 0 ? "通过 ✓" : `失败 ✗ ${issues.length} 项 → invalid_output（validationErrors 供内核修复轮回喂）`}`,
+      );
       if (issues.length > 0) {
         throw new ModelPortError(
           "invalid_output",
@@ -219,9 +268,163 @@ export class AnthropicModelPort implements ModelPort {
     };
   }
 
-  /** V1 不实现流式（接口可选）；后续按 Messages API SSE 补齐 */
-  stream?(_request: ModelRequest): AsyncIterable<ModelStreamEvent> {
-    throw new ModelPortError("unavailable", "anthropic adapter: streaming not implemented in V1");
+  /**
+   * 流式（Messages API SSE）：thinking/text 增量实时产出（仅展示用），最终以 done 携带的
+   * 完整 ModelResponse 交付（与 generate 同一套解析与 schema 预校验，§6.4 信任纪律不变）。
+   */
+  async *stream(request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+    const { baseUrl, model, authToken, apiKey, maxTokens, fetchImpl } = this.resolved;
+    if (authToken === undefined && apiKey === undefined) {
+      throw new ModelPortError(
+        "unavailable",
+        "anthropic: no ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY configured",
+      );
+    }
+    const body = this.buildRequestBody(request, model, maxTokens);
+    body["stream"] = true;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "anthropic-version": ANTHROPIC_VERSION,
+    };
+    if (authToken !== undefined) headers["authorization"] = `Bearer ${authToken}`;
+    else if (apiKey !== undefined) headers["x-api-key"] = apiKey;
+
+    trace(`→ POST ${baseUrl}/v1/messages (stream) model=${model} maxTokens=${body["max_tokens"]} timeout=${request.timeoutMs}ms`);
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}/v1/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(request.timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === "TimeoutError") {
+        throw new ModelPortError("timeout", `anthropic: request timed out after ${request.timeoutMs}ms`);
+      }
+      throw new ModelPortError(
+        "unavailable",
+        `anthropic: request failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    trace(`← HTTP ${response.status} ${response.statusText} (stream)`);
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new ModelPortError(
+        "unavailable",
+        `anthropic: HTTP ${response.status} ${response.statusText}`,
+        { status: response.status, body: errText.slice(0, 500) },
+      );
+    }
+    const streamBody = response.body;
+    if (streamBody === null || streamBody === undefined) {
+      throw new ModelPortError("unavailable", "anthropic: streaming response has no body");
+    }
+
+    // SSE 事件处理：累积 blocks/usage/stop_reason，thinking/text 增量即时产出
+    const blocks: Array<AnthropicContentBlock & { partialJson?: string }> = [];
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let stopReason: string | undefined;
+    let modelId = model;
+    const handleEvent = (evt: Record<string, unknown>): ModelStreamEvent | undefined => {
+      switch (evt["type"]) {
+        case "message_start": {
+          const message = evt["message"] as { model?: string; usage?: { input_tokens?: number } } | undefined;
+          inputTokens = message?.usage?.input_tokens ?? inputTokens;
+          modelId = message?.model ?? modelId;
+          return undefined;
+        }
+        case "content_block_start": {
+          blocks[evt["index"] as number] = { ...(evt["content_block"] as AnthropicContentBlock) };
+          return undefined;
+        }
+        case "content_block_delta": {
+          const delta = evt["delta"] as
+            | { type?: string; text?: string; thinking?: string; partial_json?: string }
+            | undefined;
+          const block = blocks[evt["index"] as number];
+          if (delta?.type === "thinking_delta") {
+            if (block !== undefined) block.thinking = (block.thinking ?? "") + (delta.thinking ?? "");
+            return { type: "thinking_delta", text: delta.thinking ?? "" };
+          }
+          if (delta?.type === "text_delta") {
+            if (block !== undefined) block.text = (block.text ?? "") + (delta.text ?? "");
+            return { type: "text_delta", text: delta.text ?? "" };
+          }
+          if (delta?.type === "input_json_delta" && block !== undefined) {
+            block.partialJson = (block.partialJson ?? "") + (delta.partial_json ?? "");
+          }
+          return undefined;
+        }
+        case "message_delta": {
+          const delta = evt["delta"] as { stop_reason?: string } | undefined;
+          stopReason = delta?.stop_reason ?? stopReason;
+          const usage = evt["usage"] as { output_tokens?: number } | undefined;
+          outputTokens = usage?.output_tokens ?? outputTokens;
+          return undefined;
+        }
+        case "error": {
+          const error = evt["error"] as { message?: string } | undefined;
+          throw new ModelPortError("unavailable", `anthropic: stream error: ${error?.message ?? "unknown"}`);
+        }
+        default:
+          return undefined;
+      }
+    };
+
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of streamBody) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let sep = buffer.indexOf("\n\n");
+      while (sep >= 0) {
+        const rawEvent = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        sep = buffer.indexOf("\n\n");
+        const data = rawEvent
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .join("");
+        if (data === "" || data === "[DONE]") continue;
+        let evt: Record<string, unknown>;
+        try {
+          evt = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const out = handleEvent(evt);
+        if (out !== undefined) yield out;
+      }
+    }
+
+    // 组装标准响应形态（tool_use 的入参由 input_json_delta 分片拼装）
+    const finalBlocks: AnthropicContentBlock[] = blocks
+      .filter((b) => b !== undefined)
+      .map((b) => {
+        if (b.type === "tool_use" && b.partialJson !== undefined) {
+          let input: unknown = b.input;
+          try {
+            input = b.partialJson === "" ? {} : (JSON.parse(b.partialJson) as unknown);
+          } catch {
+            input = undefined; // JSON 不完整 → toModelResponse 判 invalid_output
+          }
+          return { type: "tool_use", name: b.name, input };
+        }
+        return { type: b.type, text: b.text };
+      });
+    const raw: AnthropicResponse = {
+      model: modelId,
+      content: finalBlocks,
+      usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+      stop_reason: stopReason,
+    };
+    trace(
+      `   流式完成: stopReason=${stopReason} usage=in:${inputTokens}/out:${outputTokens} blocks=[${finalBlocks.map((b) => b.type).join(",")}]`,
+    );
+    const parsed = this.toModelResponse(raw, request, model);
+    yield { type: "done", response: parsed };
   }
 
   private buildRequestBody(

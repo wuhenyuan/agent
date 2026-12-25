@@ -10,7 +10,8 @@
     "typecheck": "tsc -b",
     "test": "vitest run",
     "test:watch": "vitest",
-    "cli": "tsx packages/cli/src/main.ts"
+    "cli": "tsx packages/cli/src/main.ts",
+    "metrics": "node scripts/agent-metrics.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

@@ -311,7 +311,7 @@ export function meshAssessmentWorkflow(): WorkflowDefinition {
       structuredOutputSchema: ASSESSMENT_ANNOTATION_SCHEMA,
       degradation: "skip_with_marker",
       // 思考型模型（推理 token 占用预算与时长）：AgentNode 超时放宽到 120s
-      timeoutMs: 120_000,
+      timeoutMs: 180_000,
     },
     gate: {
       kind: "planGate",
@@ -329,7 +329,7 @@ export function meshAssessmentWorkflow(): WorkflowDefinition {
       instructions: PROPOSE_INSTRUCTIONS,
       // propose 不传 structuredOutputSchema：内核内置 DetectionPlan schema
       degradation: "default_branch",
-      timeoutMs: 120_000, // 同 interpret：思考型模型放宽
+      timeoutMs: 180_000, // 同 interpret：思考型模型放宽
     },
     risk: {
       kind: "capability",
@@ -352,7 +352,7 @@ export function meshAssessmentWorkflow(): WorkflowDefinition {
       instructions: COMPOSE_INSTRUCTIONS,
       structuredOutputSchema: ASSESSMENT_ANNOTATION_SCHEMA,
       degradation: "skip_with_marker",
-      timeoutMs: 120_000, // 同 interpret：思考型模型放宽
+      timeoutMs: 180_000, // 同 interpret：思考型模型放宽
     },
   };
 

@@ -4,6 +4,7 @@
  * HTTP/网络/超时失败映射、usage 与 modelId 透传。
  */
 import { describe, expect, it } from "vitest";
+import type { ModelResponse } from "@agent-platform/contracts";
 import { ModelPortError } from "@agent-platform/contracts";
 import {
   AnthropicModelPort,
@@ -38,6 +39,20 @@ function capturedFetch(status = 200, body?: unknown): {
       usage: { input_tokens: 11, output_tokens: 7 },
       stop_reason: "end_turn",
     });
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+/** SSE 流式假 fetch：把事件数组编码为 text/event-stream 响应体 */
+function sseFetch(events: unknown[]): {
+  fetchImpl: typeof fetch;
+  calls: Array<{ url: string; init: RequestInit }>;
+} {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const body = events.map((e) => `event: x\ndata: ${JSON.stringify(e)}\n\n`).join("");
+  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
   }) as typeof fetch;
   return { fetchImpl, calls };
 }
@@ -85,6 +100,39 @@ describe("AnthropicModelPort", () => {
     expect(res.usage).toEqual({ inputTokens: 11, outputTokens: 7 });
     expect(res.modelId).toBe("claude-sonnet-5-5");
     expect(res.stopReason).toBe("end_turn");
+  });
+
+  it("流式：SSE 解析 → thinking 增量产出，done 携带完整 ModelResponse（强制工具 + schema 预校验）", async () => {
+    const { fetchImpl, calls } = sseFetch([
+      { type: "message_start", message: { model: "glm-5.2", usage: { input_tokens: 20 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "thinking" } },
+      { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "想一想" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "tool_use", name: "structured_output", input: {} } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"summary":"流式完成"}' } },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 33 } },
+      { type: "message_stop" },
+    ]);
+    const port = new AnthropicModelPort({
+      baseUrl: "gw.example.com",
+      authToken: "tok",
+      model: "m",
+      fetchImpl,
+    });
+    const got: Array<{ type: string; text?: string }> = [];
+    let done: ModelResponse | undefined;
+    for await (const evt of port.stream({ messages: [{ role: "user", content: "hi" }], structuredOutputSchema: SCHEMA, timeoutMs: 5000 })) {
+      if (evt.type === "done") done = evt.response;
+      else got.push({ type: evt.type, text: evt.text });
+    }
+    expect(got).toEqual([{ type: "thinking_delta", text: "想一想" }]);
+    expect(done?.structuredOutput).toEqual({ summary: "流式完成" });
+    expect(done?.usage).toEqual({ inputTokens: 20, outputTokens: 33 });
+    expect(done?.stopReason).toBe("tool_use");
+    expect(done?.modelId).toBe("glm-5.2");
+    const body = JSON.parse((calls[0]?.init as { body: string }).body) as Record<string, unknown>;
+    expect(body["stream"]).toBe(true);
   });
 
   it("结构化输出：合成强制工具 + tool_choice 锁定，tool_use.input 作为 structuredOutput", async () => {

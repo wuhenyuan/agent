@@ -333,6 +333,7 @@ export class WorkflowRuntime {
       facts: [...state.facts],
       annotations: [...state.annotations],
       decisions: [...state.decisions],
+      usedModels: [...(state.snapshot.usedModels ?? [])],
     };
   }
 

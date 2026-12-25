@@ -16,4 +16,6 @@ export interface RunOutcome {
   facts: PersistedFact[];
   annotations: PersistedAnnotation[];
   decisions: PersistedDecision[];
+  /** 实际服务的模型 id（网关可能替换请求模型——审计口径以此为准） */
+  usedModels: string[];
 }

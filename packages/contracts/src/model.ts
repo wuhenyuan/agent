@@ -54,7 +54,12 @@ export interface ModelResponse {
   modelId: string;
 }
 
+/**
+ * 流式事件。thinking/text 增量仅用于实时展示与观测（§6.4 信任纪律不变：
+ * 增量不落 State、不参与决策——最终结果以 done 携带的完整 ModelResponse 为准）。
+ */
 export type ModelStreamEvent =
+  | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string }
   | { type: "done"; response: ModelResponse };
 

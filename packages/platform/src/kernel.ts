@@ -51,6 +51,11 @@ export interface KernelConfig {
    * 机制领域无关：内核按 key 匹配 ref 路径并回调 provider(view)，领域投影逻辑留在组合根。
    */
   refSources?: Record<string, RefSourceProvider>;
+  /**
+   * 内核扩展：模型流式增量回调（透传 AgentRuntime.onModelStreamDelta）。
+   * 配置后，实现 stream 的 ModelPort 走 SSE 流式，thinking/text 增量实时回调（仅展示用）。
+   */
+  onModelStreamDelta?: (delta: { node: string; kind: "thinking" | "text"; text: string }) => void;
 }
 
 export type { RunOutcome };
@@ -88,6 +93,7 @@ export function createKernel(config: KernelConfig): Kernel {
     registry: config.registry,
     clock,
     observability,
+    onModelStreamDelta: config.onModelStreamDelta,
     requestApproval: async (request) =>
       config.approval !== undefined ? await config.approval(request) : "deny",
   });

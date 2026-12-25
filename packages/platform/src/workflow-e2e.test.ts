@@ -99,6 +99,7 @@ function setup(opts: {
   policy?: PolicySet;
   modelPorts?: Record<string, ModelPort>;
   approval?: ApprovalFn;
+  onModelStreamDelta?: (delta: { node: string; kind: "thinking" | "text"; text: string }) => void;
 }): {
   kernel: ReturnType<typeof createKernel>;
   storage: InMemoryStoragePort;
@@ -114,6 +115,7 @@ function setup(opts: {
     storage,
     modelPorts: opts.modelPorts ?? {},
     approval: opts.approval as never,
+    onModelStreamDelta: opts.onModelStreamDelta,
   });
   kernel.bus.subscribe((e) => events.push(e));
   return { kernel, storage, events };
@@ -530,7 +532,11 @@ describe("Workflow e2e：LLM 降级矩阵与结构化输出", () => {
     };
   }
 
-  function agentSetup(port: ModelPort, policy?: PolicySet) {
+  function agentSetup(
+    port: ModelPort,
+    policy?: PolicySet,
+    onModelStreamDelta?: (delta: { node: string; kind: "thinking" | "text"; text: string }) => void,
+  ) {
     return setup({
       bindings: [makeCapability("t.detect", async () => ({
         status: "succeeded",
@@ -539,6 +545,7 @@ describe("Workflow e2e：LLM 降级矩阵与结构化输出", () => {
       }))],
       modelPorts: { main: port },
       policy,
+      onModelStreamDelta,
     });
   }
 
@@ -571,6 +578,56 @@ describe("Workflow e2e：LLM 降级矩阵与结构化输出", () => {
     expect(outcome.annotations[0]?.content).toEqual({ summary: "已修复" });
     expect(countEvents(events, "model.invoked")).toBe(2);
     expect(countEvents(events, "model.completed")).toBe(2);
+  });
+
+  it("adapter 抛 invalid_output 带 detail → 修复轮回喂原始回复与逐项校验错误", async () => {
+    // 回归：内核 catch 必须取回 ModelPortError.detail（§6.4 精准回喂），
+    // 否则修复轮 assistant 消息为空、错误只剩一行汇总，退化为原样重试。
+    const port = new FakeModelPort((call) => {
+      if (call === 1) {
+        throw new ModelPortError("invalid_output", "structured output failed (1 issue(s))", {
+          raw: '{"summary": 42',
+          validationErrors: [{ path: "summary", message: "expected string" }],
+        });
+      }
+      return modelResponse({ summary: "已修复" });
+    });
+    const { kernel } = agentSetup(port);
+    const outcome = await kernel.run(interpDef("skip_with_marker"), {});
+    expect(outcome.status).toBe("completed");
+    expect(port.calls).toHaveLength(2);
+    const repair = port.calls[1]?.messages ?? [];
+    expect(repair).toHaveLength(3);
+    expect(repair[1]?.content).toBe('{"summary": 42'); // assistant 消息 = 原始回复（唯一承载处）
+    expect(repair[2]?.content).toContain("summary: expected string"); // 逐项校验错误
+    expect(repair[2]?.content).not.toContain('{"summary": 42'); // 指令不再重复内嵌原始回复
+  });
+
+  it("流式：thinking/text 增量转发回调，done 结果正常落 annotation（不走 generate）", async () => {
+    const deltas: Array<{ kind: string; text: string }> = [];
+    let generateCalled = false;
+    const streamingPort: ModelPort = {
+      generate: () => {
+        generateCalled = true;
+        return Promise.reject(new Error("流式模式下不应走 generate"));
+      },
+      stream: async function* () {
+        yield { type: "thinking_delta", text: "推理中" };
+        yield { type: "text_delta", text: "部分文本" };
+        yield { type: "done", response: modelResponse({ summary: "流式结果" }) };
+      },
+    };
+    const { kernel } = agentSetup(streamingPort, undefined, (d) =>
+      deltas.push({ kind: d.kind, text: d.text }),
+    );
+    const outcome = await kernel.run(interpDef("skip_with_marker"), {});
+    expect(outcome.status).toBe("completed");
+    expect(generateCalled).toBe(false);
+    expect(deltas).toEqual([
+      { kind: "thinking", text: "推理中" },
+      { kind: "text", text: "部分文本" },
+    ]);
+    expect(outcome.annotations[0]?.content).toEqual({ summary: "流式结果" });
   });
 
   it("invalid structured output 且修复轮仍失败 → skip_with_marker 降级", async () => {
