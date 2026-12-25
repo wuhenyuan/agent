@@ -18,6 +18,7 @@ import type {
   TransportProcess,
   WorkflowDefinition,
 } from "@agent-platform/contracts";
+import { KernelExecutionManager } from "./execution.js";
 import { createKernel } from "./kernel.js";
 import { InMemoryStoragePort } from "./memory-storage.js";
 import { CapabilityRegistryImpl } from "./registry.js";
@@ -295,8 +296,12 @@ describe("ExecutionManager 协议帧（假 BindingTransport，无真实子进程
 
     const def = singleNodeDef("t.abort", 100000);
     const running = kernel.run(def, {});
-    // 等到 invoke 已发出再取消
-    await new Promise((r) => setTimeout(r, 10));
+    // 等条件而不是固定 sleep：等到 invoke 帧真实发出再取消（消除负载下的偶发失败）
+    for (let i = 0; i < 400; i++) {
+      if (transport.processes[0]?.written.some((e) => e.kind === "invoke") === true) break;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(transport.processes[0]?.written.some((e) => e.kind === "invoke")).toBe(true);
     const runId = transport.launched[0]?.request.runId ?? "";
     kernel.cancel(runId);
     const outcome = await running;
@@ -305,6 +310,90 @@ describe("ExecutionManager 协议帧（假 BindingTransport，无真实子进程
     expect(log).toContain("write:cancel");
     expect(log.indexOf("write:cancel")).toBeLessThan(log.indexOf("kill:force"));
   }, 10000);
+
+  it("signal 在 start 之前已中止 → 远端不拉起进程、立即 cancelled（取消不丢）", async () => {
+    const transport = new FakeTransport();
+    const manager = new KernelExecutionManager({
+      transports: { cli: transport },
+      graceMs: 20,
+    });
+    const binding = cliBinding("t.preabort");
+    const controller = new AbortController();
+    controller.abort();
+    const { done } = manager.startAwait(binding, {
+      runId: "run-pre",
+      nodeId: "n",
+      descriptor: binding.descriptor,
+      input: {},
+      timeoutMs: 1000,
+      signal: controller.signal,
+    });
+    const ev = await done;
+    expect(ev.kind).toBe("cancelled");
+    expect(transport.launched).toHaveLength(0);
+  });
+
+  it("signal 在 start 之前已中止 → in-process 不执行执行器、立即 cancelled", async () => {
+    let executed = false;
+    const descriptor = remoteDescriptor("t.inproc");
+    const binding: CapabilityBinding = {
+      kind: "inprocess",
+      descriptor,
+      executor: {
+        describe: () => descriptor,
+        execute: async () => {
+          executed = true;
+          return { status: "succeeded", output: {}, facts: [] };
+        },
+      },
+    };
+    const manager = new KernelExecutionManager({});
+    const controller = new AbortController();
+    controller.abort();
+    const { done } = manager.startAwait(binding, {
+      runId: "run-inproc",
+      nodeId: "n",
+      descriptor,
+      input: {},
+      timeoutMs: 1000,
+      signal: controller.signal,
+    });
+    const ev = await done;
+    expect(ev.kind).toBe("cancelled");
+    expect(executed).toBe(false);
+  });
+
+  it("远端 event 信封保留 domainEvent 与完整 payload", async () => {
+    const transport = new FakeTransport((proc) => {
+      const baseOnWrite = proc.onWrite;
+      proc.onWrite = (env, p) => {
+        baseOnWrite?.(env, p);
+        if (env.kind === "invoke") {
+          p.emitLine({
+            protocolVersion: IPC_PROTOCOL_VERSION,
+            kind: "event",
+            requestId: env.requestId,
+            payload: { type: "mesh.detection.concluded", payload: { capabilityId: "mesh.parse", count: 12 } },
+          });
+          p.emitLine({
+            protocolVersion: IPC_PROTOCOL_VERSION,
+            kind: "result",
+            requestId: env.requestId,
+            payload: { status: "succeeded", output: { ok: true }, facts: [] },
+          });
+        }
+      };
+    });
+    const { kernel, events } = makeKernel(transport, reg("t.event"));
+    const outcome = await kernel.run(singleNodeDef("t.event"), {});
+    expect(outcome.status).toBe("completed");
+    const progress = events.filter((e) => e.type === "capability.progress");
+    const domain = progress.find((e) => (e.payload as { domainEvent?: string }).domainEvent !== undefined);
+    expect(domain?.payload).toMatchObject({
+      domainEvent: "mesh.detection.concluded",
+      payload: { capabilityId: "mesh.parse", count: 12 },
+    });
+  });
 
   it("进程非正常退出且无 result → failed(category=resource)", async () => {
     const transport = new FakeTransport((proc) => {

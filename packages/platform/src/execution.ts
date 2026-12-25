@@ -227,13 +227,35 @@ export class KernelExecutionManager implements ExecutionManager {
       return;
     }
     const controller = new AbortController();
+    // 已中止的 signal 不会重放 abort 事件：启动前先检查（取消不能丢）
+    if (request.signal.aborted) {
+      controller.abort();
+      io.setCancel(async () => undefined);
+      io.finish({
+        executionId: io.executionId,
+        kind: "cancelled",
+        at: io.at(),
+        result: { status: "unknown", reason: "cancelled", facts: [] },
+      });
+      return;
+    }
     const onOuterAbort = (): void => {
       controller.abort();
     };
     request.signal.addEventListener("abort", onOuterAbort, { once: true });
 
+    let timeoutId: Timer | undefined;
+    const clearTimer = (): void => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+    };
+
     io.setCancel(async () => {
       controller.abort();
+      clearTimer();
+      request.signal.removeEventListener("abort", onOuterAbort);
       io.finish({
         executionId: io.executionId,
         kind: "cancelled",
@@ -242,8 +264,9 @@ export class KernelExecutionManager implements ExecutionManager {
       });
     });
 
-    const timeoutId: Timer = setTimeout(() => {
+    timeoutId = setTimeout(() => {
       controller.abort();
+      request.signal.removeEventListener("abort", onOuterAbort);
       io.finish({
         executionId: io.executionId,
         kind: "timedout",
@@ -284,7 +307,7 @@ export class KernelExecutionManager implements ExecutionManager {
       .then(() => binding.executor.execute(request.input, context))
       .then((result) => {
         request.signal.removeEventListener("abort", onOuterAbort);
-        clearTimeout(timeoutId);
+        clearTimer();
         io.finish({
           executionId: io.executionId,
           kind: result.status === "failed" ? "failed" : "completed",
@@ -295,7 +318,7 @@ export class KernelExecutionManager implements ExecutionManager {
       })
       .catch((err: unknown) => {
         request.signal.removeEventListener("abort", onOuterAbort);
-        clearTimeout(timeoutId);
+        clearTimer();
         io.finish({
           executionId: io.executionId,
           kind: "failed",
@@ -338,10 +361,26 @@ export class KernelExecutionManager implements ExecutionManager {
         : NULL_LOGGER;
 
     let proc: TransportProcess;
+    // 已中止的 signal 不会重放 abort 事件：启动前先检查，避免取消后仍拉起子进程
+    if (request.signal.aborted) {
+      io.setCancel(async () => undefined);
+      io.finish({
+        executionId: io.executionId,
+        kind: "cancelled",
+        at: io.at(),
+        result: { status: "unknown", reason: "cancelled", facts: [] },
+      });
+      return;
+    }
     const artifactsDir = await this.prepareArtifactsDir(request.runId, io.executionId);
+    const cleanupArtifacts = (): void => {
+      this.tempDirs.delete(artifactsDir);
+      void rm(artifactsDir, { recursive: true, force: true }).catch(() => undefined);
+    };
     try {
       proc = await transport.launch(binding, request, artifactsDir);
     } catch (err) {
+      cleanupArtifacts();
       io.finish({
         executionId: io.executionId,
         kind: "failed",
@@ -382,6 +421,7 @@ export class KernelExecutionManager implements ExecutionManager {
       terminalSeen = true;
       if (timeoutId !== undefined) clearTimeout(timeoutId);
       if (graceId !== undefined) clearTimeout(graceId);
+      cleanupArtifacts();
       io.finish({ executionId: io.executionId, kind: "failed", at: io.at(), error });
       // §7.2 结束必清理：V1 每次执行独占进程，终态后立即回收（残留子进程会钉住宿主事件循环）
       void this.reapProcess(proc, killing);
@@ -392,7 +432,23 @@ export class KernelExecutionManager implements ExecutionManager {
       terminalSeen = true;
       if (timeoutId !== undefined) clearTimeout(timeoutId);
       if (graceId !== undefined) clearTimeout(graceId);
+      cleanupArtifacts();
       io.finish({ executionId: io.executionId, kind: "completed", at: io.at(), result });
+      void this.reapProcess(proc, killing);
+    };
+
+    const finishCancelled = (): void => {
+      if (terminalSeen) return;
+      terminalSeen = true;
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (graceId !== undefined) clearTimeout(graceId);
+      cleanupArtifacts();
+      io.finish({
+        executionId: io.executionId,
+        kind: "cancelled",
+        at: io.at(),
+        result: { status: "unknown", reason: "cancelled", facts: [] },
+      });
       void this.reapProcess(proc, killing);
     };
 
@@ -409,28 +465,15 @@ export class KernelExecutionManager implements ExecutionManager {
     const cancelPath = (mode: "graceful" | "force"): void => {
       if (terminalSeen) return;
       if (mode === "force") {
-        void forceKillThen(() => {
-          io.finish({
-            executionId: io.executionId,
-            kind: "cancelled",
-            at: io.at(),
-            result: { status: "unknown", reason: "cancelled", facts: [] },
-          });
-        });
+        void forceKillThen(finishCancelled);
         return;
       }
       if (cancelSent) return;
       cancelSent = true;
       void send("cancel", { reason: "cancelled", graceful: true });
+      if (graceId !== undefined) clearTimeout(graceId);
       graceId = setTimeout(() => {
-        void forceKillThen(() => {
-          io.finish({
-            executionId: io.executionId,
-            kind: "cancelled",
-            at: io.at(),
-            result: { status: "unknown", reason: "cancelled", facts: [] },
-          });
-        });
+        void forceKillThen(finishCancelled);
       }, this.graceMs);
     };
 
@@ -438,7 +481,9 @@ export class KernelExecutionManager implements ExecutionManager {
     const onAbort = (): void => {
       cancelPath("graceful");
     };
-    request.signal.addEventListener("abort", onAbort, { once: true });
+    // 进程启动期间（await launch）signal 可能已中止：补检查后再挂监听
+    if (request.signal.aborted) onAbort();
+    else request.signal.addEventListener("abort", onAbort, { once: true });
 
     // 超时：发 cancel 信封（graceful）→ 宽限 → kill(force) → unknown(timeout)
     timeoutId = setTimeout(() => {
@@ -512,16 +557,18 @@ export class KernelExecutionManager implements ExecutionManager {
           return;
         }
         case "event": {
-          // 结构化领域事件映射为 progress（保留类型名）
-          const type =
-            typeof (e.payload as { type?: unknown } | null)?.type === "string"
-              ? String((e.payload as { type: unknown }).type)
-              : "domain_event";
+          // 结构化领域事件映射为 progress，同时保留类型名与完整 payload（与 in-process 形态一致）
+          const evt = e.payload as { type?: unknown; payload?: unknown } | null;
+          const type = typeof evt?.type === "string" ? String(evt.type) : "domain_event";
           io.progress({
             executionId: io.executionId,
             kind: "progress",
             at: io.at(),
-            progress: { message: type },
+            progress: {
+              message: type,
+              domainEvent: type,
+              payload: evt?.payload,
+            } as IpcProgress,
           });
           return;
         }
@@ -549,6 +596,11 @@ export class KernelExecutionManager implements ExecutionManager {
     proc.onExit((info) => {
       // 主动 kill 导致的退出不算崩溃
       if (terminalSeen || killing) return;
+      // 协作取消后子进程自行退出且未回 result → 归为 cancelled 而非 resource 失败
+      if (cancelSent) {
+        finishCancelled();
+        return;
+      }
       fail({
         code: "PROCESS_EXITED_ABNORMALLY",
         category: "resource",

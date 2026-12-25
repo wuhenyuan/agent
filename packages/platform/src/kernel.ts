@@ -56,6 +56,8 @@ export interface KernelConfig {
    * 配置后，实现 stream 的 ModelPort 走 SSE 流式，thinking/text 增量实时回调（仅展示用）。
    */
   onModelStreamDelta?: (delta: { node: string; kind: "thinking" | "text"; text: string }) => void;
+  /** 内核诊断追踪回调（组合根按需注入，内核不读环境变量） */
+  trace?: (message: string) => void;
 }
 
 export type { RunOutcome };
@@ -94,6 +96,7 @@ export function createKernel(config: KernelConfig): Kernel {
     clock,
     observability,
     onModelStreamDelta: config.onModelStreamDelta,
+    trace: config.trace,
     requestApproval: async (request) =>
       config.approval !== undefined ? await config.approval(request) : "deny",
   });
@@ -106,7 +109,7 @@ export function createKernel(config: KernelConfig): Kernel {
     execution,
     agent,
     observability,
-    budgetFactory: (budget) => new DefaultBudgetHandle(budget),
+    budgetFactory: (budget, restored) => new DefaultBudgetHandle(budget, restored),
     approval: config.approval,
     filesystem: config.filesystem,
     capabilityFsRoots: config.capabilityFsRoots,

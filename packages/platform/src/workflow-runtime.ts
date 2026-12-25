@@ -60,7 +60,10 @@ export interface WorkflowRuntimeDeps {
   execution: KernelExecutionManager;
   agent: AgentRuntime;
   observability: KernelObservability;
-  budgetFactory(budget?: import("@agent-platform/contracts").WorkflowBudget): BudgetHandle;
+  budgetFactory(
+    budget?: import("@agent-platform/contracts").WorkflowBudget,
+    restored?: import("@agent-platform/contracts").BudgetSnapshot,
+  ): BudgetHandle;
   approval?: ApprovalHandler;
   filesystem?: FilesystemPort;
   capabilityFsRoots?: readonly string[];
@@ -164,6 +167,10 @@ export class WorkflowRuntime {
       if (ns.status === "running") {
         state.transitionNode(name, "pending");
         await state.save();
+      } else if (ns.status === "unknown" && ns.unknownReason === "cancelled") {
+        // 取消不是检测结论：resume 时重置为 pending 重跑（与被 kill 的 running 节点语义一致）
+        state.transitionNode(name, "pending", { unknownReason: undefined });
+        await state.save();
       }
     }
     // cancelled→running 为 resume 专有恢复迁移：中断 run 续跑完成后应落 completed
@@ -171,6 +178,8 @@ export class WorkflowRuntime {
       state.transitionRun("running");
       await state.save();
     }
+    // §7.2 清理：恢复时回收已知临时执行目录（孤儿目录/进程）
+    await this.deps.execution.reconcile();
     return await this.executeRun(def, {}, state, runId, "resume");
   }
 
@@ -187,12 +196,23 @@ export class WorkflowRuntime {
     const priorEventCount =
       mode === "resume" ? (await this.deps.storage.listEvents(runId)).length : 0;
     const factory = new EventFactory(runId, this.deps.clock, priorEventCount);
+    const restoredBudget = mode === "resume" ? state.snapshot.budgetRemaining : undefined;
+    const innerBudget = this.deps.budgetFactory(def.budget, restoredBudget);
+    // 预算包装：每次扣减后把剩余量写回快照，resume 续算而非重置满额
+    const budget: BudgetHandle = {
+      snapshot: () => innerBudget.snapshot(),
+      charge: (kind, amount) => {
+        innerBudget.charge(kind, amount);
+        state.setBudgetRemaining(innerBudget.snapshot());
+      },
+      canAfford: (tier) => innerBudget.canAfford(tier),
+    };
     const ctx: RunCtx = {
       def,
       runId,
       input,
       state,
-      budget: this.deps.budgetFactory(def.budget),
+      budget,
       factory,
       emit: async (): Promise<void> => undefined,
       controller: new AbortController(),
@@ -230,7 +250,7 @@ export class WorkflowRuntime {
           state.transitionRun("running");
           await state.save();
         }
-        this.rebuildDedupeFromEvents(ctx);
+        await this.rebuildDedupeFromEvents(ctx);
       }
 
       let result: "completed" | "failed" | "cancelled";
@@ -245,32 +265,31 @@ export class WorkflowRuntime {
       }
       status = await this.finalize(ctx, result);
     } finally {
+      await state.save().catch(() => undefined);
       this.active.delete(runId);
       this.deps.observability.endRun(runId, status ?? "failed");
     }
     return this.buildOutcome(runId, status, state);
   }
 
-  /** 从持久化事件重建去重表（capability.completed payload 携带 dedupeKey + outputKey） */
-  private rebuildDedupeFromEvents(ctx: RunCtx): void {
-    void (async () => {
-      const events = await this.deps.storage.listEvents(ctx.runId);
-      for (const event of events) {
-        if (event.type !== "capability.completed") continue;
-        const payload = event.payload as {
-          status?: string;
-          dedupeKey?: string;
-          outputKey?: string;
-          node?: string;
-        };
-        if (payload.status === "succeeded" && typeof payload.dedupeKey === "string") {
-          ctx.dedupe.set(payload.dedupeKey, {
-            node: payload.node ?? event.nodeId ?? "",
-            outputKey: payload.outputKey ?? payload.node ?? event.nodeId ?? "",
-          });
-        }
+  /** 从持久化事件重建去重表（capability.completed payload 携带 dedupeKey + outputKey）；必须 await */
+  private async rebuildDedupeFromEvents(ctx: RunCtx): Promise<void> {
+    const events = await this.deps.storage.listEvents(ctx.runId);
+    for (const event of events) {
+      if (event.type !== "capability.completed") continue;
+      const payload = event.payload as {
+        status?: string;
+        dedupeKey?: string;
+        outputKey?: string;
+        node?: string;
+      };
+      if (payload.status === "succeeded" && typeof payload.dedupeKey === "string") {
+        ctx.dedupe.set(payload.dedupeKey, {
+          node: payload.node ?? event.nodeId ?? "",
+          outputKey: payload.outputKey ?? payload.node ?? event.nodeId ?? "",
+        });
       }
-    })();
+    }
   }
 
   private async finalize(
@@ -279,19 +298,20 @@ export class WorkflowRuntime {
   ): Promise<RunStatus> {
     const state = ctx.state;
     if (result === "completed") {
+      // 仅当本次真正发生终态迁移时才发 run.completed（resume 已 failed/completed 的 run 不重复发）
       if (!isTerminalRunStatus(state.snapshot.status)) {
         state.transitionRun("completed");
         await state.save();
+        await ctx.emit("run.completed", {
+          outputs: Object.keys(state.snapshot.outputs),
+        });
       }
-      await ctx.emit("run.completed", {
-        outputs: Object.keys(state.snapshot.outputs),
-      });
     } else if (result === "cancelled") {
       if (!isTerminalRunStatus(state.snapshot.status)) {
         state.transitionRun("cancelled");
         await state.save();
+        await ctx.emit("run.cancelled", { reason: "cancelled by caller" });
       }
-      await ctx.emit("run.cancelled", { reason: "cancelled by caller" });
     }
     // failed 已在 failRun 内完成迁移与 run.failed 事件
     return state.snapshot.status;
@@ -429,8 +449,11 @@ export class WorkflowRuntime {
         if (st.status === "failed") return { kind: "goto", target: node.defaultBranch };
         return await this.runPlanGateNode(ctx, name, node);
       }
-      case "parallel":
+      case "parallel": {
+        const st = ctx.state.ensureNode(name);
+        if (isTerminalNodeStatus(st.status)) return { kind: "goto", target: node.join };
         return await this.runParallelNode(ctx, name, node);
+      }
       case "capability": {
         const st = ctx.state.ensureNode(name);
         if (isTerminalNodeStatus(st.status)) return { kind: "next" };
@@ -698,6 +721,8 @@ export class WorkflowRuntime {
     const maxAttempts = 1 + ctx.def.errorPolicy.maxRetries;
     const startedAtMs = Date.now();
     for (;;) {
+      // 取消可发生在重试退避期间：每次尝试前先检查，避免取消后又派发下一次调用
+      if (ctx.controller.signal.aborted) return { kind: "cancelled" };
       state.transitionNode(name, "running");
       await state.save();
       budget.charge("capability_invocations", 1);
@@ -746,6 +771,12 @@ export class WorkflowRuntime {
         },
         extras,
       );
+      // 取消时显式调 execution.cancel：不响应 signal 的执行器也会被标记 cancelled 并终止等待
+      const cancelThisAttempt = (): void => {
+        void handle.cancel("graceful");
+      };
+      if (ctx.controller.signal.aborted) cancelThisAttempt();
+      else ctx.controller.signal.addEventListener("abort", cancelThisAttempt, { once: true });
       // 进度事件实时转发为 capability.progress（终态事件经 done 等待）
       handle.onEvent((e) => {
         if (e.kind !== "progress") return;
@@ -757,6 +788,7 @@ export class WorkflowRuntime {
       });
       const ev = await done;
       ctx.controller.signal.removeEventListener("abort", onOuterAbort);
+      ctx.controller.signal.removeEventListener("abort", cancelThisAttempt);
 
       if (ev.kind === "timedout") {
         // 超时是 unknown 一等结果，不重试
@@ -1091,7 +1123,7 @@ export class WorkflowRuntime {
     const defaultBranch = async (
       decisionKind: string,
       detail: Record<string, unknown>,
-    ): Promise<StepResult> => {
+    ): Promise<{ kind: "goto"; target: string }> => {
       ctx.state.transitionNode(name, "succeeded");
       await ctx.state.save();
       await ctx.emit(
@@ -1104,18 +1136,116 @@ export class WorkflowRuntime {
       return { kind: "goto", target: node.defaultBranch };
     };
 
-    // 轮数上限：gate 声明与 WorkflowBudget 双重约束
+    // 轮数上限：gate 声明、WorkflowBudget 与 V1 单轮限制三重约束。
+    // V1 未实现 gate 重入/回边（D10 多轮补充）：有效上限钳制为 1——
+    // 允许 maxSupplementRounds > 1 只会让运行时在回边场景空转到步数上限，不如如实限制。
     const maxRounds = Math.min(
       node.maxSupplementRounds,
       ctx.def.budget?.maxSupplementRounds ?? node.maxSupplementRounds,
+      1,
     );
     const roundsUsed = ctx.state.ensureNode(name).supplementRounds ?? 0;
-    if (roundsUsed >= maxRounds) {
-      return await defaultBranch("plan.rounds_exhausted", {
-        roundsUsed,
-        maxRounds,
-      });
+
+    // 恢复重放：已接受的计划持久化在 decision 明细里（含完整 steps 与轮次）；
+    // 若当前轮次已接受计划（进程在步骤执行中被 kill），直接重放该计划——
+    // 按合成节点终态跳过已完成步骤、只执行未完成步骤，不再重新询问模型
+    //（旧实现恢复后重新提议并按位置跳过已终态合成节点，会把新计划步骤静默跳过）。
+    // 注意：重放的是已记账的同一轮，必须在“轮数是否耗尽”判定之前检查。
+    const acceptedDetail = [...ctx.state.decisions]
+      .reverse()
+      .map((d) => d.detail as { node?: unknown; round?: unknown; plan?: unknown })
+      .find((d) => d.node === name && d.round === roundsUsed && d.plan !== undefined);
+    let plan: DetectionPlan;
+    if (acceptedDetail !== undefined) {
+      plan = acceptedDetail.plan as DetectionPlan;
+      await ctx.emit(
+        "plan.replayed",
+        { node: name, rationale: plan.rationale, stepCount: planStepCount(plan), round: roundsUsed },
+        { nodeId: name },
+      );
+    } else {
+      if (roundsUsed >= maxRounds) {
+        return await defaultBranch("plan.rounds_exhausted", {
+          roundsUsed,
+          maxRounds,
+        });
+      }
+      const resolved = await this.proposeAndValidatePlan(ctx, name, node, maxRounds, roundsUsed);
+      if (resolved.kind !== "planAccepted") return resolved;
+      plan = resolved.plan;
+      // 计划通过：plan.validated → 记账轮数 → 逐步骤执行（普通 CapabilityNode 机制）
+      await ctx.emit(
+        "plan.validated",
+        { node: name, rationale: plan.rationale, stepCount: planStepCount(plan) },
+        { nodeId: name },
+      );
+      await this.recordDecision(ctx, "plan.accepted", {
+        node: name,
+        round: roundsUsed + 1,
+        steps: planSteps(plan).map((s) => s.capabilityId),
+        plan: { rationale: plan.rationale, steps: planSteps(plan) },
+      }, name);
+      ctx.state.setNodePatch(name, { supplementRounds: roundsUsed + 1 });
+      ctx.budget.charge("supplement_rounds", 1);
     }
+
+    const steps = planSteps(plan);
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i] as PlanStep;
+      // 合成节点名 "<gate>.supplement.<i>"：与 CapabilityNode 同状态/事件/重试/观测
+      const synth = `${name}.supplement.${i}`;
+      const st = ctx.state.ensureNode(synth);
+      if (isTerminalNodeStatus(st.status)) continue;
+      const pseudoNode: CapabilityNode = {
+        kind: "capability",
+        capabilityRef: { id: step.capabilityId, versionRange: "*" },
+        input: { type: "literal", value: step.input },
+      };
+      const res = await this.runCapabilityNode(ctx, synth, pseudoNode);
+      if (res.kind === "run_failed" || res.kind === "cancelled") return res;
+    }
+
+    ctx.state.transitionNode(name, "succeeded");
+    await ctx.state.save();
+    await ctx.emit(
+      "node.completed",
+      { node: name, status: "succeeded", supplementRounds: roundsUsed + 1 },
+      { nodeId: name },
+    );
+    this.deps.observability.endNode(ctx.runId, name, "succeeded");
+    return { kind: "goto", target: node.afterSupplement };
+  }
+
+  /**
+   * 提议 + 校验链 + 一次修复轮。成功返回 {kind:"planAccepted", plan}；
+   * 需跳转/失败时返回 StepResult（defaultBranch / run_failed）。
+   */
+  private async proposeAndValidatePlan(
+    ctx: RunCtx,
+    name: string,
+    node: PlanGateNode,
+    maxRounds: number,
+    roundsUsed: number,
+  ): Promise<
+    | { kind: "planAccepted"; plan: DetectionPlan }
+    | { kind: "goto"; target: string }
+    | { kind: "run_failed"; code: string; message: string }
+  > {
+    const defaultBranch = async (
+      decisionKind: string,
+      detail: Record<string, unknown>,
+    ): Promise<{ kind: "goto"; target: string }> => {
+      ctx.state.transitionNode(name, "succeeded");
+      await ctx.state.save();
+      await ctx.emit(
+        "node.completed",
+        { node: name, status: "succeeded", outcome: decisionKind },
+        { nodeId: name },
+      );
+      this.deps.observability.endNode(ctx.runId, name, "succeeded");
+      await this.recordDecision(ctx, decisionKind, { node: name, ...detail }, name);
+      return { kind: "goto", target: node.defaultBranch };
+    };
 
     const proposeDef = ctx.def.nodes[node.propose];
     if (proposeDef === undefined || proposeDef.kind !== "agent") {
@@ -1207,45 +1337,7 @@ export class WorkflowRuntime {
         return await defaultBranch("plan.rejected_after_repair", { reasons });
       }
     }
-
-    // 计划通过：plan.validated → 记账轮数 → 逐步骤执行（普通 CapabilityNode 机制）
-    await ctx.emit(
-      "plan.validated",
-      { node: name, rationale: plan.rationale, stepCount: planStepCount(plan) },
-      { nodeId: name },
-    );
-    await this.recordDecision(ctx, "plan.accepted", {
-      node: name,
-      steps: planSteps(plan).map((s) => s.capabilityId),
-    }, name);
-    ctx.state.setNodePatch(name, { supplementRounds: roundsUsed + 1 });
-    ctx.budget.charge("supplement_rounds", 1);
-
-    const steps = planSteps(plan);
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i] as PlanStep;
-      // 合成节点名 "<gate>.supplement.<i>"：与 CapabilityNode 同状态/事件/重试/观测
-      const synth = `${name}.supplement.${i}`;
-      const st = ctx.state.ensureNode(synth);
-      if (isTerminalNodeStatus(st.status)) continue;
-      const pseudoNode: CapabilityNode = {
-        kind: "capability",
-        capabilityRef: { id: step.capabilityId, versionRange: "*" },
-        input: { type: "literal", value: step.input },
-      };
-      const res = await this.runCapabilityNode(ctx, synth, pseudoNode);
-      if (res.kind === "run_failed" || res.kind === "cancelled") return res;
-    }
-
-    ctx.state.transitionNode(name, "succeeded");
-    await ctx.state.save();
-    await ctx.emit(
-      "node.completed",
-      { node: name, status: "succeeded", supplementRounds: roundsUsed + 1 },
-      { nodeId: name },
-    );
-    this.deps.observability.endNode(ctx.runId, name, "succeeded");
-    return { kind: "goto", target: node.afterSupplement };
+    return { kind: "planAccepted", plan };
   }
 
   /**
@@ -1285,7 +1377,7 @@ export class WorkflowRuntime {
     }
     if (schemaReasons.length > 0) return schemaReasons;
 
-    // ② 存在性 + stability
+    // ② 存在性 + stability + 可被计划调用（allowInPlan fail-closed，防止 LLM 写结论层事实）
     const existenceReasons: string[] = [];
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i] as PlanStep;
@@ -1297,6 +1389,10 @@ export class WorkflowRuntime {
       } else if (binding.descriptor.stability === "deprecated") {
         existenceReasons.push(
           `step[${i}]: capability "${step.capabilityId}" is deprecated`,
+        );
+      } else if (binding.descriptor.allowInPlan !== true) {
+        existenceReasons.push(
+          `step[${i}]: capability "${step.capabilityId}" is not permitted in plans (allowInPlan=false)`,
         );
       }
     }
@@ -1345,6 +1441,40 @@ export class WorkflowRuntime {
             `step[${i}]: require_approval was not approved: ${decision.reason}`,
           );
         }
+      }
+      // ③b 干跑 G1（capability.dispatch 主体）：避免计划门放行、派发处才拒绝导致 run 半途失败。
+      // 两种主体命中的规则可以不同（如 capability 规则 deny / planAction 规则 allow）。
+      const dispatchDecision = this.deps.policy.evaluate("capability.dispatch", {
+        subject: { capability: step.capabilityId },
+        budgetWithin: ctx.budget.canAfford(tier),
+      });
+      await ctx.emit(
+        "policy.evaluated",
+        {
+          point: "capability.dispatch",
+          effect: dispatchDecision.effect,
+          matchedRule: dispatchDecision.matchedRule,
+          subject: step.capabilityId,
+          step: i,
+          dryRun: true,
+        },
+        { nodeId: gateName },
+      );
+      if (dispatchDecision.effect === "deny") {
+        await ctx.emit(
+          "policy.denied",
+          {
+            point: "capability.dispatch",
+            subject: step.capabilityId,
+            reason: dispatchDecision.reason,
+            step: i,
+            dryRun: true,
+          },
+          { nodeId: gateName },
+        );
+        policyReasons.push(
+          `step[${i}]: denied by capability dispatch policy: ${dispatchDecision.reason}`,
+        );
       }
     }
     if (policyReasons.length > 0) return policyReasons;

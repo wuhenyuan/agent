@@ -46,6 +46,8 @@ function testDescriptor(id: string, over: Partial<CapabilityDescriptor> = {}): C
       concurrency: "exclusive",
     },
     stability: "stable",
+    // 测试能力默认允许被 LLM 计划引用（生产描述符缺省 fail-closed）
+    allowInPlan: true,
     ...over,
   };
 }
@@ -921,11 +923,9 @@ describe("Workflow e2e：resume 恢复", () => {
     expect(resumed.status).toBe("completed");
     expect(seen.length).toBe(callsAfterRun); // 已成功节点零重跑
     expect(resumed.outputs).toEqual(first.outputs);
-    // resume 后事件编号继续单调（种子 = 已有事件数）
+    // 终态 run 的 resume 不再重复发 run.completed（旧实现重复 emit，事件与状态矛盾）
     const newEvents = events.slice(eventsAfterRun);
-    expect(newEvents.length).toBeGreaterThan(0);
-    expect(newEvents.every((e) => e.runId === first.runId)).toBe(true);
-    expect(newEvents[0]?.eventId).toBe(`${first.runId}#${eventsAfterRun + 1}`);
+    expect(newEvents.filter((e) => e.type === "run.completed")).toHaveLength(0);
     const ids = events.map((e) => e.eventId);
     expect(new Set(ids).size).toBe(ids.length); // 全程无撞号
   });
@@ -964,7 +964,7 @@ describe("Workflow e2e：resume 恢复", () => {
     expect(snap?.nodeStates.second?.attempts).toBe(2); // running→pending 重置后再执行一次
   });
 
-  it("workflowId/version 不一致 → 抛错；未知 runId → 抛错；终态 run → 抛错", async () => {
+  it("workflowId/version 不一致 → 抛错；未知 runId → 抛错", async () => {
     const { kernel } = setup({ bindings: [echoCapability("t.echo", [])] });
     const def = threeStepDef();
     const outcome = await kernel.run(def, {});
@@ -987,6 +987,9 @@ describe("Workflow e2e：resume 恢复", () => {
     expect(again.status).toBe("completed");
     expect(seen.length).toBe(callsAfterRun); // 零重跑
     expect(again.outputs).toEqual(first.outputs);
+    // 已 completed 的 run 不再发第二个 run.completed
+    const events = await kernel.storage.listEvents(first.runId);
+    expect(events.filter((e) => e.type === "run.completed")).toHaveLength(1);
   });
 });
 
@@ -1140,5 +1143,332 @@ describe("Workflow e2e：边界校验与执行语义", () => {
       errorPolicy: errorPolicy(),
     };
     await expect(kernel.run(def, {})).rejects.toThrow(/initialNode/);
+  });
+});
+
+// ---------------------------------------------------------------- 修复回归
+
+describe("Workflow e2e：修复回归（计划白名单 / G1-G2 一致 / 恢复 / 取消 / 预算）", () => {
+  function localAgentSetup(port: ModelPort, policy?: PolicySet) {
+    return setup({
+      bindings: [makeCapability("t.detect", async () => ({
+        status: "succeeded",
+        output: { n: 1 },
+        facts: [{ subject: "m", key: "k", value: 1, evidence: {} }],
+      }))],
+      modelPorts: { main: port },
+      policy,
+    });
+  }
+
+  function localInterpDef(degradation: "skip_with_marker" | "default_branch" | "fallback_workflow" | "reject_run"): WorkflowDefinition {
+    return {
+      id: "wf-reg-agent",
+      version: "1.0.0",
+      initialNode: "detect",
+      nodes: {
+        detect: { kind: "capability", capabilityRef: { id: "t.detect", versionRange: "*" }, input: { type: "literal", value: {} } },
+        interp: {
+          kind: "agent",
+          agentKind: "interpret",
+          modelRef: "main",
+          instructions: "解读检测事实",
+          structuredOutputSchema: INTERPRET_SCHEMA,
+          annotationKey: "interp",
+          degradation,
+        },
+      },
+      errorPolicy: errorPolicy(),
+    };
+  }
+
+  const EXTRA_SCHEMA = {
+    type: "object",
+    properties: { label: { type: "string" } },
+    required: ["label"],
+    additionalProperties: false,
+  };
+
+  function planGateDef(maxSupplementRounds = 2): WorkflowDefinition {
+    return {
+      id: "wf-reg-gate",
+      version: "1.0.0",
+      initialNode: "detect",
+      nodes: {
+        detect: { kind: "capability", capabilityRef: { id: "t.detect", versionRange: "*" }, input: { type: "literal", value: { kind: "base" } } },
+        gate: {
+          kind: "planGate",
+          propose: "propose",
+          maxSupplementRounds,
+          defaultBranch: "fallback",
+          afterSupplement: "after",
+        },
+        propose: {
+          kind: "agent",
+          agentKind: "propose",
+          modelRef: "main",
+          instructions: "提议补充检测",
+          degradation: "default_branch",
+        },
+        fallback: { kind: "capability", capabilityRef: { id: "t.fallback", versionRange: "*" }, input: { type: "literal", value: {} } },
+        after: { kind: "capability", capabilityRef: { id: "t.after", versionRange: "*" }, input: { type: "literal", value: {} } },
+      },
+      errorPolicy: errorPolicy({ failFast: false }),
+    };
+  }
+
+  function gateBindings() {
+    return [
+      echoCapability("t.detect", []),
+      echoCapability("t.fallback", []),
+      echoCapability("t.after", []),
+      makeCapability("t.extra", async (input) => ({
+        status: "succeeded",
+        output: { extra: input },
+        facts: [],
+      }), { inputSchema: EXTRA_SCHEMA }),
+      makeCapability("t.closed", async () => ({ status: "succeeded", output: {}, facts: [] }), {
+        allowInPlan: false,
+      }),
+    ];
+  }
+
+  it("allowInPlan=false 的能力不出现在计划目录，且计划引用被校验链拒绝", async () => {
+    const plan = { rationale: "r", steps: [{ capabilityId: "t.closed", input: {}, purpose: "p" }] };
+    const port = new FakeModelPort(() => modelResponse(plan));
+    const { kernel, events } = setup({ bindings: gateBindings(), modelPorts: { main: port } });
+    const outcome = await kernel.run(planGateDef(), {});
+    expect(outcome.status).toBe("completed");
+    expect(port.calls[0]?.messages[0]?.content).not.toContain("t.closed");
+    expect(port.calls[1]?.messages.at(-1)?.content).toContain("not permitted in plans");
+    expect(countEvents(events, "plan.rejected")).toBe(2);
+    expect(outcome.outputs.fallback).toBeDefined();
+  });
+
+  it("G2 放行但 G1 dispatch 拒绝 → 校验链阶段就拒绝（不在派发处半途失败）", async () => {
+    const plan = { rationale: "r", steps: [{ capabilityId: "t.extra", input: { label: "x" }, purpose: "p" }] };
+    const port = new FakeModelPort(() => modelResponse(plan));
+    const policy: PolicySet = {
+      default: "deny",
+      rules: [
+        { subject: { planAction: "*" }, effect: "allow" },
+        { subject: { tool: "main" }, effect: "allow" },
+        { subject: { capability: "t.detect" }, effect: "allow" },
+        { subject: { capability: "t.fallback" }, effect: "allow" },
+        { subject: { capability: "t.after" }, effect: "allow" },
+        { subject: { capability: "t.extra" }, effect: "deny" },
+      ],
+    };
+    const { kernel, events } = setup({ bindings: gateBindings(), modelPorts: { main: port }, policy });
+    const outcome = await kernel.run(planGateDef(), {});
+    expect(outcome.status).toBe("completed");
+    expect(port.calls[1]?.messages.at(-1)?.content).toContain("denied by capability dispatch policy");
+    expect(outcome.outputs["gate.supplement.0"]).toBeUndefined();
+    expect(countEvents(events, "plan.rejected")).toBe(2);
+  });
+
+  it("resume 重放已接受计划：不重新询问模型，未完成步骤按原计划补跑", async () => {
+    const plan = {
+      rationale: "两步",
+      steps: [
+        { capabilityId: "t.extra", input: { label: "a" }, purpose: "p1" },
+        { capabilityId: "t.extra", input: { label: "b" }, purpose: "p2" },
+      ],
+    };
+    const port = new FakeModelPort(() => modelResponse(plan));
+    const { kernel, storage, events } = setup({ bindings: gateBindings(), modelPorts: { main: port } });
+    const def = planGateDef();
+    const first = await kernel.run(def, {});
+    expect(first.status).toBe("completed");
+    expect(port.calls).toHaveLength(1);
+    expect(first.outputs["gate.supplement.1"]).toEqual({ extra: { label: "b" } });
+
+    // 模拟：接受计划后进程在步骤 1 执行中被 kill（步骤 0 已成功，步骤 1 未完成，gate 处于 running）
+    const snap = await storage.loadRun(first.runId);
+    if (snap === undefined) throw new Error("snapshot missing");
+    snap.nodeStates["gate.supplement.1"] = { status: "pending", attempts: 0 };
+    delete snap.outputs["gate.supplement.1"];
+    snap.nodeStates.gate = { status: "running", attempts: 1, supplementRounds: 1 };
+    await storage.saveRun(snap);
+    // 同步抹掉该步骤“尚未发生”的事件（去重表重建依据 capability.completed 事件）
+    const remaining = (storage.eventsByRun.get(first.runId) ?? []).filter((e) => {
+      const node = (e.payload as { node?: string } | undefined)?.node ?? e.nodeId;
+      return node !== "gate.supplement.1";
+    });
+    storage.eventsByRun.set(first.runId, remaining);
+
+    const resumed = await kernel.resume(def, first.runId);
+    expect(resumed.status).toBe("completed");
+    expect(port.calls).toHaveLength(1); // 未重新询问模型
+    expect(resumed.outputs["gate.supplement.1"]).toEqual({ extra: { label: "b" } });
+    expect(events.some((e) => e.type === "plan.replayed")).toBe(true);
+  });
+
+  it("resume 恢复预算剩余量：budgetRemaining=0 时不再派发能力", async () => {
+    const seen: Array<{ id: string; input: unknown }> = [];
+    const a = makeCapability("t.a", async (input) => { seen.push({ id: "t.a", input }); return { status: "succeeded", output: { ok: 1 }, facts: [] }; });
+    const { kernel, storage } = setup({ bindings: [a] });
+    const def: WorkflowDefinition = {
+      id: "wf-budget-resume",
+      version: "1.0.0",
+      initialNode: "first",
+      nodes: {
+        first: { kind: "capability", capabilityRef: { id: "t.a", versionRange: "*" }, input: { type: "literal", value: { i: 1 } } },
+        second: { kind: "capability", capabilityRef: { id: "t.a", versionRange: "*" }, input: { type: "literal", value: { i: 2 } } },
+      },
+      errorPolicy: errorPolicy({ failFast: false }),
+      budget: { maxCapabilityInvocations: 1 },
+    };
+    const t = "2026-01-01T00:00:00Z";
+    await storage.saveRun({
+      runId: "run-budget",
+      workflowId: def.id,
+      workflowVersion: def.version,
+      status: "running",
+      createdAt: t,
+      updatedAt: t,
+      nodeStates: {
+        first: { status: "succeeded", attempts: 1, startedAt: t, endedAt: t },
+        second: { status: "pending", attempts: 0 },
+      },
+      outputs: { first: { ok: 1 } },
+      usedModels: [],
+      budgetRemaining: { capability_invocations: 0 },
+    });
+    const outcome = await kernel.resume(def, "run-budget");
+    expect(outcome.status).toBe("completed");
+    expect(seen).toHaveLength(0);
+    const snap = await storage.loadRun("run-budget");
+    expect(snap?.nodeStates.second?.status).toBe("failed");
+    expect(snap?.nodeStates.second?.error?.code).toBe("BUDGET_EXCEEDED");
+  });
+
+  it("resume 回读历史 decisions（outcome.decisions 不丢）", async () => {
+    const seen: Array<{ id: string; input: unknown }> = [];
+    const { kernel } = setup({ bindings: [echoCapability("t.echo", seen)] });
+    const def: WorkflowDefinition = {
+      id: "wf-decisions-resume",
+      version: "1.0.0",
+      initialNode: "d",
+      nodes: {
+        d: { kind: "decision", branches: [], else: "a" },
+        a: { kind: "capability", capabilityRef: { id: "t.echo", versionRange: "*" }, input: { type: "literal", value: {} } },
+      },
+      errorPolicy: errorPolicy(),
+    };
+    const first = await kernel.run(def, {});
+    expect(first.decisions.some((d) => d.kind === "branch.taken")).toBe(true);
+    const resumed = await kernel.resume(def, first.runId);
+    expect(resumed.decisions.some((d) => d.kind === "branch.taken")).toBe(true);
+  });
+
+  it("parallel 节点完成后 resume：终态守卫生效，不再抛 KERNEL_INTERNAL", async () => {
+    const seen: Array<{ id: string; input: unknown }> = [];
+    const { kernel } = setup({
+      bindings: [echoCapability("t.a", seen), echoCapability("t.b", seen), echoCapability("t.join", seen)],
+    });
+    const def: WorkflowDefinition = {
+      id: "wf-par-resume",
+      version: "1.0.0",
+      initialNode: "par",
+      nodes: {
+        par: { kind: "parallel", branches: [["x"], ["y"]], join: "j" },
+        j: { kind: "capability", capabilityRef: { id: "t.join", versionRange: "*" }, input: { type: "literal", value: {} } },
+        x: { kind: "capability", capabilityRef: { id: "t.a", versionRange: "*" }, input: { type: "literal", value: {} } },
+        y: { kind: "capability", capabilityRef: { id: "t.b", versionRange: "*" }, input: { type: "literal", value: {} } },
+      },
+      errorPolicy: errorPolicy(),
+    };
+    const first = await kernel.run(def, {});
+    expect(first.status).toBe("completed");
+    const resumed = await kernel.resume(def, first.runId);
+    expect(resumed.status).toBe("completed");
+  });
+
+  it("重试退避期间取消：不再派发第二次尝试", async () => {
+    let calls = 0;
+    const flaky = makeCapability(
+      "t.flaky",
+      async () => {
+        calls += 1;
+        return {
+          status: "failed",
+          error: { code: "TEMP", category: "transient", message: "retry me", retryable: true },
+        };
+      },
+      {
+        executionHints: {
+          timeoutMs: 200,
+          idempotent: true,
+          sideEffects: ["none"],
+          costTier: "cheap",
+          concurrency: "exclusive",
+        },
+      },
+    );
+    const { kernel, events } = setup({ bindings: [flaky] });
+    const def: WorkflowDefinition = {
+      id: "wf-cancel-backoff",
+      version: "1.0.0",
+      initialNode: "n",
+      nodes: { n: { kind: "capability", capabilityRef: { id: "t.flaky", versionRange: "*" }, input: { type: "literal", value: {} } } },
+      errorPolicy: { maxRetries: 2, backoffMs: 120, failFast: true },
+    };
+    const running = kernel.run(def, {});
+    await until(() => events.some((e) => e.type === "capability.invoked"));
+    const runId = events.find((e) => e.type === "run.started")?.runId ?? "";
+    kernel.cancel(runId);
+    const outcome = await running;
+    expect(outcome.status).toBe("cancelled");
+    expect(calls).toBe(1);
+  });
+
+  it("失败但携带 usage 的调用同样计费；model_calls 上限阻断修复轮", async () => {
+    const port = new FakeModelPort(() => {
+      throw new ModelPortError("invalid_output", "bad output", {
+        raw: "x",
+        validationErrors: [{ path: "summary", message: "expected string" }],
+        usage: { inputTokens: 10, outputTokens: 5 },
+      });
+    });
+    const { kernel } = localAgentSetup(port);
+    const def = localInterpDef("skip_with_marker");
+    def.budget = { maxModelCalls: 1 };
+    const outcome = await kernel.run(def, {});
+    expect(outcome.status).toBe("completed");
+    expect(port.calls).toHaveLength(1); // 修复轮被预算阻断
+    const ann = outcome.annotations.find((a: { key: string }) => a.key === "interp");
+    expect(ann?.content).toMatchObject({ degraded: true, marker: "budget_exhausted" });
+  });
+
+  it("剩余 token 额度作为 costBudget 下传给模型端口（事前约束）", async () => {
+    const port = new FakeModelPort(() => modelResponse({ summary: "ok" }));
+    const { kernel } = localAgentSetup(port);
+    const def = localInterpDef("skip_with_marker");
+    def.budget = { maxModelTokens: 50 };
+    await kernel.run(def, {});
+    expect(port.calls[0]?.costBudget).toEqual({ maxTokens: 50 });
+  });
+
+  it("非类型化适配器异常 → internal，降级标记为 adapter_error", async () => {
+    const port: ModelPort = {
+      generate: async () => {
+        throw new TypeError("adapter bug");
+      },
+    };
+    const { kernel } = localAgentSetup(port);
+    const outcome = await kernel.run(localInterpDef("skip_with_marker"), {});
+    expect(outcome.status).toBe("completed");
+    expect(outcome.annotations[0]?.content).toMatchObject({ degraded: true, marker: "adapter_error" });
+  });
+
+  it("G4 policy deny → 降级标记为 policy_denied", async () => {
+    const port = new FakeModelPort(() => modelResponse({ summary: "s" }));
+    const { kernel } = localAgentSetup(port, {
+      default: "allow",
+      rules: [{ subject: { tool: "main" }, effect: "deny" }],
+    });
+    const outcome = await kernel.run(localInterpDef("skip_with_marker"), {});
+    expect(outcome.annotations[0]?.content).toMatchObject({ degraded: true, marker: "policy_denied" });
   });
 });

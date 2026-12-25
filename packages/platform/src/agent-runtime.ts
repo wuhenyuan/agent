@@ -32,14 +32,6 @@ import { validateJsonSchema } from "./schema.js";
 import type { StateManager } from "./state.js";
 import { nowIso, tryParseJson } from "./util.js";
 
-// ---- 调试埋点：AGENT_TRACE=1 时把内核决策细节写到 stderr（仅诊断用，不改变任何行为） ----
-function trace(msg: string): void {
-  const flag = process.env["AGENT_TRACE"];
-  if (flag === "1" || flag === "true") {
-    process.stderr.write(`[trace][kernel] ${msg}\n`);
-  }
-}
-
 export { DETECTION_PLAN_JSON_SCHEMA };
 
 export const DEFAULT_MODEL_TIMEOUT_MS = 30_000;
@@ -55,6 +47,8 @@ export interface AgentRuntimeOptions {
   requestApproval(request: ApprovalRequest): Promise<"approve" | "deny">;
   /** 内核扩展：模型流式增量回调。配置后，实现 stream 的 ModelPort 走 SSE 流式（增量仅展示，结果仍以 done 为准） */
   onModelStreamDelta?: (delta: { node: string; kind: "thinking" | "text"; text: string }) => void;
+  /** 追踪输出回调（组合根注入；内核自身不读环境变量、不写 stderr） */
+  trace?: (message: string) => void;
 }
 
 export interface AgentRunArgs {
@@ -90,6 +84,10 @@ type CallResult =
 export class AgentRuntime {
   constructor(private readonly options: AgentRuntimeOptions) {}
 
+  private trace(msg: string): void {
+    this.options.trace?.(msg);
+  }
+
   async runNode(args: AgentRunArgs): Promise<AgentNodeOutcome> {
     const planLike = args.node.agentKind === "plan" || args.node.agentKind === "propose";
     // plan/propose 必须产出 DetectionPlan：强制使用内置 schema（契约注释如此）
@@ -98,16 +96,16 @@ export class AgentRuntime {
       : args.node.structuredOutputSchema ?? undefined;
 
     const baseMessages = this.buildMessages(args, planLike);
-    trace(
+    this.trace(
       `runNode "${args.nodeName}" agentKind=${args.node.agentKind} modelRef=${args.node.modelRef} ` +
         `schema=${planLike ? "DetectionPlan(内核内置)" : schema !== undefined ? "node.structuredOutputSchema" : "无"} ` +
         `degradation=${args.node.degradation} timeoutMs=${args.node.timeoutMs ?? DEFAULT_MODEL_TIMEOUT_MS}`,
     );
-    trace(`   prompt 组装: ${baseMessages.length} 条消息 / ${baseMessages[0]?.content.length ?? 0} chars`);
+    this.trace(`   prompt 组装: ${baseMessages.length} 条消息 / ${baseMessages[0]?.content.length ?? 0} chars`);
     let result = await this.callModel(args, baseMessages, schema, 1);
     if (!result.ok && result.kind === "invalid_output") {
       // 修复轮（仅一次）：原始响应 + 校验错误回喂模型（§6.4）
-      trace("↻ invalid_output → 进入修复轮 attempt=2（回喂：assistant 原始回复 + 校验错误指令）");
+      this.trace("↻ invalid_output → 进入修复轮 attempt=2（回喂：assistant 原始回复 + 校验错误指令）");
       const repairMessages: ModelMessage[] = [
         ...baseMessages,
         { role: "assistant", content: result.raw ?? "" },
@@ -116,7 +114,7 @@ export class AgentRuntime {
       result = await this.callModel(args, repairMessages, schema, 2);
     }
     if (!result.ok) {
-      return await this.degrade(args, `${result.kind}: ${result.message}`);
+      return await this.degrade(args, `${result.kind}: ${result.message}`, result.kind);
     }
 
     if (planLike) {
@@ -155,8 +153,9 @@ export class AgentRuntime {
       );
     }
 
-    // G4 前置：token 预算已耗尽 → 预算降级路径（不再发起调用）
-    const tokensLeft = args.budget.snapshot().model_tokens;
+    // G4 前置：token / 调用次数预算已耗尽 → 预算降级路径（不再发起调用）
+    const snap = args.budget.snapshot();
+    const tokensLeft = snap.model_tokens;
     if (tokensLeft !== undefined && tokensLeft <= 0) {
       await args.emit(
         "budget.exceeded",
@@ -165,9 +164,19 @@ export class AgentRuntime {
       );
       return { ok: false, kind: "budget", message: "model token budget exhausted" };
     }
+    const callsLeft = snap.model_calls;
+    if (callsLeft !== undefined && callsLeft <= 0) {
+      await args.emit(
+        "budget.exceeded",
+        { node: args.nodeName, dimension: "model_calls", remaining: callsLeft },
+        { nodeId: args.nodeId },
+      );
+      return { ok: false, kind: "budget", message: "model call budget exhausted" };
+    }
 
     // G4：每次 ModelPort 调用前过 policy（subject 用 { tool: modelRef }，内核约定）
-    const budgetWithin = tokensLeft === undefined || tokensLeft > 0;
+    const budgetWithin =
+      (tokensLeft === undefined || tokensLeft > 0) && (callsLeft === undefined || callsLeft > 0);
     const decision = this.options.policy.evaluate("model.call", {
       subject: { tool: args.node.modelRef },
       budgetWithin,
@@ -230,27 +239,52 @@ export class AgentRuntime {
     const startedMs = Date.now();
     const timeoutMs = args.node.timeoutMs ?? DEFAULT_MODEL_TIMEOUT_MS;
 
+    // 事前约束：把剩余 token 额度作为 costBudget 下传，适配器据此限制 max_tokens 并在超限时抛 budget
+    const request: ModelRequest = {
+      messages,
+      structuredOutputSchema: schema,
+      timeoutMs,
+      ...(tokensLeft !== undefined ? { costBudget: { maxTokens: tokensLeft } } : {}),
+    };
+
     let response: ModelResponse;
     try {
       // port.stream 存在且组合根配置了增量回调 → 走 SSE 流式（增量仅展示，结果仍以 done 为准）
       const useStream = port.stream !== undefined && this.options.onModelStreamDelta !== undefined;
       const upstream = useStream
-        ? this.consumeModelStream(port, args.nodeName, { messages, structuredOutputSchema: schema, timeoutMs })
-        : port.generate({ messages, structuredOutputSchema: schema, timeoutMs });
+        ? this.consumeModelStream(port, args.nodeName, request)
+        : port.generate(request);
       response = await withModelTimeout(upstream, timeoutMs);
     } catch (err) {
-      const kind = err instanceof ModelPortError ? err.kind : "unavailable";
-      const message = err instanceof Error ? err.message : String(err);
-      // §6.4 精准回喂：ModelPortError.detail 约定携带 { raw, validationErrors }，
+      const kind: CallFailure["kind"] =
+        err instanceof ModelPortError ? err.kind : "internal";
+      const message =
+        err instanceof Error
+          ? err instanceof ModelPortError
+            ? err.message
+            : `${err.name}: ${err.message}`
+          : String(err);
+      // §6.4 精准回喂：ModelPortError.detail 约定携带 { raw, validationErrors, usage }，
       // 必须带回 CallFailure——修复轮靠它们把「原始回复 + 具体校验错误」喂回模型，
       // 否则修复轮退化为无信息量的原样重试（2026-12-22 trace 发现的缺陷）。
       const failure: CallFailure = { ok: false, kind, message };
       const detail = err instanceof ModelPortError ? err.detail : undefined;
       if (detail !== undefined && typeof detail === "object") {
-        const d = detail as { raw?: unknown; validationErrors?: unknown };
+        const d = detail as {
+          raw?: unknown;
+          validationErrors?: unknown;
+          usage?: { inputTokens?: unknown; outputTokens?: unknown };
+        };
         if (typeof d.raw === "string") failure.raw = d.raw;
         if (Array.isArray(d.validationErrors)) {
           failure.validationErrors = d.validationErrors as SchemaIssue[];
+        }
+        // 失败但网关已返回 usage：同样计入预算（输出不合法也烧了 token，不能成为绕过预算的通道）
+        if (d.usage !== undefined && typeof d.usage === "object") {
+          this.chargeUsage(args, {
+            inputTokens: typeof d.usage.inputTokens === "number" ? d.usage.inputTokens : 0,
+            outputTokens: typeof d.usage.outputTokens === "number" ? d.usage.outputTokens : 0,
+          });
         }
       }
       await args.emit(
@@ -263,10 +297,9 @@ export class AgentRuntime {
     }
 
     const durationMs = Date.now() - startedMs;
-    // 成本记账（仅成功调用计费；失败调用不消耗 tokens/calls）
-    args.budget.charge("model_calls", 1);
+    // 成本记账：按网关返回的 usage 对已收到响应的调用记账（含后续 schema 校验失败的调用）
+    this.chargeUsage(args, response.usage);
     const totalTokens = response.usage.inputTokens + response.usage.outputTokens;
-    if (totalTokens > 0) args.budget.charge("model_tokens", totalTokens);
     args.state.addUsedModel(response.modelId);
     await args.emit(
       "model.completed",
@@ -305,6 +338,16 @@ export class AgentRuntime {
     };
   }
 
+  /** 收到响应后统一记账：model_calls + model_tokens（成功与失败响应同口径） */
+  private chargeUsage(
+    args: AgentRunArgs,
+    usage: { inputTokens: number; outputTokens: number },
+  ): void {
+    args.budget.charge("model_calls", 1);
+    const totalTokens = usage.inputTokens + usage.outputTokens;
+    if (totalTokens > 0) args.budget.charge("model_tokens", totalTokens);
+  }
+
   /** 流式消费：增量转发回调，返回 done 携带的完整 ModelResponse。无 done 视为 unavailable。 */
   private async consumeModelStream(
     port: ModelPort,
@@ -329,8 +372,35 @@ export class AgentRuntime {
     return response;
   }
 
+  /** 降级标记如实反映真实原因（不再一律 llm_unavailable） */
+  private degradeMarker(kind: CallFailure["kind"]): string {
+    switch (kind) {
+      case "policy":
+        return "policy_denied";
+      case "budget":
+        return "budget_exhausted";
+      case "timeout":
+        return "llm_timeout";
+      case "invalid_output":
+        return "invalid_output";
+      case "config":
+        return "llm_config_error";
+      case "internal":
+        return "adapter_error";
+      case "tool_execution":
+        return "tool_execution_failed";
+      case "unavailable":
+      default:
+        return "llm_unavailable";
+    }
+  }
+
   /** §8.3 降级矩阵：行为由 node.degradation 声明 */
-  private async degrade(args: AgentRunArgs, reason: string): Promise<AgentNodeOutcome> {
+  private async degrade(
+    args: AgentRunArgs,
+    reason: string,
+    kind: CallFailure["kind"],
+  ): Promise<AgentNodeOutcome> {
     if (args.node.degradation === "reject_run") {
       return { status: "reject_run", reason };
     }
@@ -342,7 +412,7 @@ export class AgentRuntime {
         runId: args.runId,
         nodeId: args.nodeId,
         key: args.node.annotationKey ?? args.nodeName,
-        content: { degraded: true, marker: "llm_unavailable", reason },
+        content: { degraded: true, marker: this.degradeMarker(kind), reason },
         createdAt: nowIso(this.options.clock),
       };
       await args.state.recordAnnotation(annotation);
@@ -378,7 +448,8 @@ export class AgentRuntime {
       );
     }
     if (planLike) {
-      const catalog = this.options.registry.list().map((d) => ({
+      // 仅暴露显式 allowInPlan 的检测类能力；结论层能力（风险/报告）不进入 LLM 目录
+      const catalog = this.options.registry.list().filter((d) => d.allowInPlan === true).map((d) => ({
         capabilityId: d.id,
         version: d.version,
         title: d.title,
