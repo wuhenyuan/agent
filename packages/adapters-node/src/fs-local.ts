@@ -7,8 +7,8 @@
  * V1 契约只有读方法（readFile/readDir/stat），mode 字段按契约保留；
  * "read" 模式下仅提供读方法，与契约一致。
  */
-import { readFile, readdir, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { FileStat, FilesystemPort, ScopedFileSystem } from "@agent-platform/contracts";
 
 /** rel 为空串 → resolved 即 root 本身；".." 开头（严格匹配 ".." 或 "..<sep>"，避免误伤 "..foo" 类目录名）或绝对 → root 外 */
@@ -19,9 +19,22 @@ function isInsideRoot(root: string, resolved: string): boolean {
   return !(rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../"));
 }
 
+/** realpath 失败（通常是不存在）时，逐级向上解析已存在的祖先再拼回剩余段 */
+async function realpathBestEffort(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    const parent = dirname(target);
+    if (parent === target) return target;
+    const realParent = await realpathBestEffort(parent);
+    return resolve(realParent, basename(target));
+  }
+}
+
 export class LocalScopedFileSystem implements ScopedFileSystem {
   readonly roots: readonly string[];
   readonly mode: "read" | "read-write";
+  private realRootsPromise: Promise<string[]> | undefined;
 
   constructor(roots: readonly string[], mode: "read" | "read-write") {
     if (roots.length === 0) {
@@ -32,28 +45,43 @@ export class LocalScopedFileSystem implements ScopedFileSystem {
     this.mode = mode;
   }
 
+  private realRoots(): Promise<string[]> {
+    this.realRootsPromise ??= Promise.all(this.roots.map((root) => realpathBestEffort(root)));
+    return this.realRootsPromise;
+  }
+
   async readFile(target: string): Promise<Uint8Array> {
-    return readFile(this.resolveWithin(target));
+    return readFile(await this.resolveWithin(target));
   }
 
   async readDir(target: string): Promise<string[]> {
-    return readdir(this.resolveWithin(target));
+    return readdir(await this.resolveWithin(target));
   }
 
   async stat(target: string): Promise<FileStat> {
-    const s = await stat(this.resolveWithin(target));
+    const s = await stat(await this.resolveWithin(target));
     return { size: s.size, mtimeMs: s.mtimeMs, isDirectory: s.isDirectory() };
   }
 
-  /** 解析并校验：结果必须落在任一 root 内，否则 throw */
-  private resolveWithin(target: string): string {
+  /**
+   * 解析并校验：先词法 resolve 检查落在 root 内（拦 `..` / 根外绝对路径），
+   * 再 realpath 解析符号链接 / Windows junction 后再次检查（防链接逃逸；与 Python 侧 realpath 口径一致）。
+   */
+  private async resolveWithin(target: string): Promise<string> {
     const resolved = resolve(target);
-    for (const root of this.roots) {
-      if (isInsideRoot(root, resolved)) return resolved;
+    if (!this.roots.some((root) => isInsideRoot(root, resolved))) {
+      throw new Error(
+        `filesystem scope: path "${target}" escapes scope roots [${this.roots.join(", ")}]`,
+      );
     }
-    throw new Error(
-      `filesystem scope: path "${target}" escapes scope roots [${this.roots.join(", ")}]`,
-    );
+    const realResolved = await realpathBestEffort(resolved);
+    const realRoots = await this.realRoots();
+    if (!realRoots.some((root) => isInsideRoot(root, realResolved))) {
+      throw new Error(
+        `filesystem scope: path "${target}" resolves outside scope roots [${this.roots.join(", ")}]`,
+      );
+    }
+    return realResolved;
   }
 }
 

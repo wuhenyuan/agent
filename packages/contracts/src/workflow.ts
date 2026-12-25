@@ -96,6 +96,7 @@ export interface WorkflowBudget {
   maxSupplementRounds?: number;
   maxCapabilityInvocations?: number;
   maxModelTokens?: number;
+  maxModelCalls?: number;
 }
 
 export interface WorkflowDefinition {

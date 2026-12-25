@@ -22,10 +22,12 @@ export function meshAssessmentPolicy(
       ...allowedModelRefs.map(
         (ref) => ({ subject: { tool: ref }, effect: "allow" as const }),
       ),
-      // G3 fs.open：仅 modelsDir 递归只读（fs.open 的 subject = 调用方 capabilityId）
+      // G3 fs.open：仅 modelsDir 递归只读（fs.open 的 subject = 调用方 capabilityId）。
+      // 显式声明 points: ["fs.open"]——默认推导下 capability 规则只作用于 G1，不会旁路 G3。
       {
         subject: { capability: "*" },
         effect: "allow",
+        points: ["fs.open"],
         conditions: { fsScope: `${modelsDir}/**`, mode: "read" },
       },
     ],

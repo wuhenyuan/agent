@@ -56,4 +56,6 @@ export interface StoragePort {
   appendDecisions(rows: PersistedDecision[]): Promise<void>;
   listFacts(runId: string): Promise<PersistedFact[]>;
   listAnnotations(runId: string): Promise<PersistedAnnotation[]>;
+  /** 恢复时回读历史决策（plan.accepted 重放 / outcome.decisions 完整性） */
+  listDecisions(runId: string): Promise<PersistedDecision[]>;
 }

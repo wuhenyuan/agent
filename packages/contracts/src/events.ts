@@ -18,6 +18,7 @@ export type PlatformEventType =
   | "capability.failed"
   | "plan.proposed"
   | "plan.validated"
+  | "plan.replayed"
   | "plan.rejected"
   | "model.invoked"
   | "model.completed"

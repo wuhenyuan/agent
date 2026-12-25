@@ -38,6 +38,12 @@ export interface CapabilityDescriptor {
     concurrency: "exclusive" | "parallel";
   };
   stability: "stable" | "experimental" | "deprecated";
+  /**
+   * 是否允许被 LLM 计划步骤（PlanGate → PlanStep.capabilityId）调用。
+   * 缺省 false（fail-closed）：只有显式声明的检测类能力会进入 plan/propose 的能力目录并通过校验链存在性检查；
+   * 结论层/控制类能力（风险规则、报告生成）不对 LLM 开放，杜绝 LLM 通过计划步骤写入伪造事实。
+   */
+  allowInPlan?: boolean;
 }
 
 export interface ProgressReport {

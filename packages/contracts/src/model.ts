@@ -72,9 +72,13 @@ export interface ModelPort {
 export type ModelFailureKind =
   | "timeout"
   | "unavailable"
+  /** 配置类错误（401/403/404 等）：不可重试，不应被当作临时不可用静默吞掉 */
+  | "config"
   | "invalid_output"
   | "budget"
-  | "tool_execution";
+  | "tool_execution"
+  /** 适配器自身 bug / 非类型化异常（内核归类，不让其伪装成 llm_unavailable） */
+  | "internal";
 
 export class ModelPortError extends Error {
   readonly kind: ModelFailureKind;

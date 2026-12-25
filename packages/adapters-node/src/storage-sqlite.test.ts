@@ -188,6 +188,33 @@ describe("SqliteStoragePort (:memory:)", () => {
     storage.close();
   });
 
+  it("appendFacts 幂等 upsert：同 (run,node,subject,key) 重跑不产生重复事实", async () => {
+    const storage = new SqliteStoragePort(":memory:");
+    await storage.appendFacts([FACTS[0]!]);
+    await storage.appendFacts([{ ...FACTS[0]!, value: 99, recordedAt: "2026-01-02T00:00:00.000Z" }]);
+    const rows = await storage.listFacts("run-a");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.value).toBe(99);
+    storage.close();
+  });
+
+  it("批量追加是原子的：中途失败整批回滚", async () => {
+    const storage = new SqliteStoragePort(":memory:");
+    const bad = [{ ...FACTS[0]!, key: "k1" }, { ...FACTS[0]!, key: "k2", value: undefined as unknown as number }];
+    // 让第二行序列化/绑定失败：key 为 undefined 触发 NOT NULL 约束
+    const broken = [bad[0]!, { ...bad[1]!, key: undefined as unknown as string }];
+    await expect(storage.appendFacts(broken)).rejects.toThrow();
+    expect(await storage.listFacts("run-a")).toHaveLength(0);
+    storage.close();
+  });
+
+  it("listDecisions 按插入序回读", async () => {
+    const storage = new SqliteStoragePort(":memory:");
+    await storage.appendDecisions(DECISIONS);
+    expect(await storage.listDecisions("run-a")).toEqual(DECISIONS);
+    storage.close();
+  });
+
   it("appendDecisions 可写入（含 nodeId 缺省行），空数组为 no-op", async () => {
     const storage = new SqliteStoragePort(":memory:");
     await storage.appendDecisions(DECISIONS);

@@ -88,11 +88,16 @@ describe("PolicyEngineImpl", () => {
     expect(engine.evaluate("plan.step", { subject: { planAction: "a" } }).effect).toBe("require_approval");
   });
 
-  it("mode + fsScope 条件（G3）", () => {
+  it("mode + fsScope 条件（G3，规则须显式声明 points:['fs.open']）", () => {
     const set: PolicySet = {
       default: "deny",
       rules: [
-        { subject: { capability: "fs.scan_models" }, effect: "allow", conditions: { fsScope: "models/**", mode: "read" } },
+        {
+          subject: { capability: "fs.scan_models" },
+          effect: "allow",
+          points: ["fs.open"],
+          conditions: { fsScope: "models/**", mode: "read" },
+        },
       ],
     };
     const engine = new PolicyEngineImpl(set);
@@ -111,6 +116,32 @@ describe("PolicyEngineImpl", () => {
     expect(
       engine.evaluate("fs.open", { subject: { capability: "fs.scan_models" } }).effect,
     ).toBe("deny");
+  });
+
+  it("G1 无条件 capability 放行规则不旁路 G3（fs.open 未被 points 覆盖 → default）", () => {
+    const set: PolicySet = {
+      default: "deny",
+      rules: [
+        { subject: { capability: "mesh.*" }, effect: "allow" },
+        {
+          subject: { capability: "*" },
+          effect: "allow",
+          points: ["fs.open"],
+          conditions: { fsScope: "models/**", mode: "read" },
+        },
+      ],
+    };
+    const engine = new PolicyEngineImpl(set);
+    // G1 仍放行
+    expect(engine.evaluate("capability.dispatch", { subject: { capability: "mesh.parse" } }).effect).toBe("allow");
+    // G3 越界路径不再被第 0 条 G1 规则命中 → 落到带 fsScope 条件的规则 → 条件不满足 → deny
+    expect(
+      engine.evaluate("fs.open", { subject: { capability: "mesh.parse" }, fsPath: "/etc/passwd", mode: "read" }).effect,
+    ).toBe("deny");
+    // G3 界内路径命中显式 fs.open 规则
+    expect(
+      engine.evaluate("fs.open", { subject: { capability: "mesh.parse" }, fsPath: "models/a.obj", mode: "read" }).effect,
+    ).toBe("allow");
   });
 
   it("G1/G2/G4 四个评估点共用 evaluate", () => {

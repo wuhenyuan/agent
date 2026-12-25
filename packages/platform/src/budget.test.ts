@@ -48,6 +48,25 @@ describe("DefaultBudgetHandle", () => {
     expect(budget.snapshot()).toEqual({ model_tokens: 880, supplement_rounds: 2 });
   });
 
+  it("maxModelCalls 维度记账与上限判定", () => {
+    const budget = new DefaultBudgetHandle({ maxModelCalls: 2 });
+    expect(budget.snapshot().model_calls).toBe(2);
+    budget.charge("model_calls", 1);
+    expect(budget.snapshot().model_calls).toBe(1);
+    budget.charge("model_calls", 5);
+    expect(budget.snapshot().model_calls).toBe(0);
+  });
+
+  it("resume 恢复：传入上次剩余量后从剩余量续算而非重置满额", () => {
+    const budget = new DefaultBudgetHandle(
+      { maxModelTokens: 1000, maxCapabilityInvocations: 5 },
+      { model_tokens: 100, capability_invocations: 2 },
+    );
+    expect(budget.snapshot()).toEqual({ model_tokens: 100, capability_invocations: 2 });
+    budget.charge("model_tokens", 40);
+    expect(budget.snapshot().model_tokens).toBe(60);
+  });
+
   it("无任何上限时 canAfford 恒为 true 且 snapshot 为空", () => {
     const budget = new DefaultBudgetHandle();
     expect(budget.snapshot()).toEqual({});

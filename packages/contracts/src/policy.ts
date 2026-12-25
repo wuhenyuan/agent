@@ -28,6 +28,14 @@ export interface PolicyRule {
   subject: PolicySubject;
   effect: PolicyEffect;
   conditions?: PolicyConditions;
+  /**
+   * 适用评估点（G1–G4）。省略时按 subject 形态 fail-closed 推导：
+   *   capability → ["capability.dispatch"]（不含 fs.open，避免 G1 放行规则旁路 G3）
+   *   planAction → ["plan.step"]
+   *   tool       → ["model.call", "tool.call"]
+   * 需要让 capability 规则约束 fs.open 时必须显式声明 points: ["fs.open"]。
+   */
+  points?: PolicyEvaluationPoint[];
 }
 
 export interface PolicySet {

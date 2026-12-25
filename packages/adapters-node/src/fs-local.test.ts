@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -83,6 +83,27 @@ describe("LocalFilesystemPort", () => {
     const fs = new LocalFilesystemPort().createScope([root], "read");
     const bytes = await fs.readFile(join(root, "..dir-name", "c.txt"));
     expect(new TextDecoder().decode(bytes)).toBe("gamma");
+  });
+
+  it("符号链接 / Windows junction 逃逸被 realpath 围栏拒绝", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "adapters-node-outside-"));
+    const link = join(root, "linked-outside");
+    try {
+      writeFileSync(join(outside, "secret.txt"), "secret", "utf8");
+      symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
+      const fs = new LocalFilesystemPort().createScope([root], "read");
+      await expect(fs.readFile(join(link, "secret.txt"))).rejects.toThrow(/escapes scope roots|resolves outside/);
+      await expect(fs.readDir(link)).rejects.toThrow(/escapes scope roots|resolves outside/);
+      // 正常 root 内文件仍可读
+      expect(new TextDecoder().decode(await fs.readFile(join(root, "a.txt")))).toBe("alpha");
+    } finally {
+      if (process.platform === "win32") {
+        try { rmdirSync(link); } catch { /* ignore */ }
+      } else {
+        try { unlinkSync(link); } catch { /* ignore */ }
+      }
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it("空 root 列表在 createScope 即抛错", () => {

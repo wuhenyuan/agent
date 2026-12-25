@@ -111,6 +111,30 @@ export class SqliteStoragePort implements StoragePort {
     this.filePath = filePath;
     this.db = new DatabaseSync(filePath);
     this.db.exec(SCHEMA_SQL);
+    // 旧库可能已有重复事实行：唯一索引创建失败时保持向后兼容（写入仍走事务内查询 upsert）
+    try {
+      this.db.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_unique ON facts (run_id, node_id, subject, key)",
+      );
+    } catch {
+      // legacy duplicate rows: ignore
+    }
+  }
+
+  /** 事务包装：批量追加要么全成功要么全回滚 */
+  private inTransaction(fn: () => void): void {
+    this.db.exec("BEGIN");
+    try {
+      fn();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   async appendEvent(event: PlatformEvent): Promise<void> {
@@ -195,23 +219,49 @@ export class SqliteStoragePort implements StoragePort {
 
   async appendFacts(rows: PersistedFact[]): Promise<void> {
     if (rows.length === 0) return;
-    const statement = this.db.prepare(
+    const insert = this.db.prepare(
       `INSERT INTO facts (run_id, node_id, capability_id, capability_version, subject, key, value, evidence, recorded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    for (const row of rows) {
-      statement.run(
-        row.runId,
-        row.nodeId,
-        row.capabilityId,
-        row.capabilityVersion,
-        row.subject,
-        row.key,
-        toJsonText(row.value),
-        toJsonText(row.evidence ?? {}),
-        row.recordedAt,
-      );
-    }
+    const update = this.db.prepare(
+      `UPDATE facts SET capability_id = ?, capability_version = ?, value = ?, evidence = ?, recorded_at = ?
+       WHERE run_id = ? AND node_id = ? AND subject = ? AND key = ?`,
+    );
+    const exists = this.db.prepare(
+      `SELECT id FROM facts WHERE run_id = ? AND node_id = ? AND subject = ? AND key = ?`,
+    );
+    this.inTransaction(() => {
+      for (const row of rows) {
+        const value = toJsonText(row.value);
+        const evidence = toJsonText(row.evidence ?? {});
+        // 幂等 upsert：崩溃恢复重跑同一节点不会产生重复事实（无唯一索引的旧库同样生效）
+        if (exists.get(row.runId, row.nodeId, row.subject, row.key) !== undefined) {
+          update.run(
+            row.capabilityId,
+            row.capabilityVersion,
+            value,
+            evidence,
+            row.recordedAt,
+            row.runId,
+            row.nodeId,
+            row.subject,
+            row.key,
+          );
+        } else {
+          insert.run(
+            row.runId,
+            row.nodeId,
+            row.capabilityId,
+            row.capabilityVersion,
+            row.subject,
+            row.key,
+            value,
+            evidence,
+            row.recordedAt,
+          );
+        }
+      }
+    });
   }
 
   async listFacts(runId: string): Promise<PersistedFact[]> {
@@ -240,16 +290,18 @@ export class SqliteStoragePort implements StoragePort {
       `INSERT INTO annotations (run_id, node_id, key, content, model_id, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
-    for (const row of rows) {
-      statement.run(
-        row.runId,
-        row.nodeId,
-        row.key,
-        toJsonText(row.content),
-        bindNullable(row.modelId),
-        row.createdAt,
-      );
-    }
+    this.inTransaction(() => {
+      for (const row of rows) {
+        statement.run(
+          row.runId,
+          row.nodeId,
+          row.key,
+          toJsonText(row.content),
+          bindNullable(row.modelId),
+          row.createdAt,
+        );
+      }
+    });
   }
 
   async listAnnotations(runId: string): Promise<PersistedAnnotation[]> {
@@ -275,15 +327,33 @@ export class SqliteStoragePort implements StoragePort {
       `INSERT INTO decisions (run_id, node_id, kind, detail, created_at)
        VALUES (?, ?, ?, ?, ?)`,
     );
-    for (const row of rows) {
-      statement.run(
-        row.runId,
-        bindNullable(row.nodeId),
-        row.kind,
-        toJsonText(row.detail ?? {}),
-        row.createdAt,
-      );
-    }
+    this.inTransaction(() => {
+      for (const row of rows) {
+        statement.run(
+          row.runId,
+          bindNullable(row.nodeId),
+          row.kind,
+          toJsonText(row.detail ?? {}),
+          row.createdAt,
+        );
+      }
+    });
+  }
+
+  async listDecisions(runId: string): Promise<PersistedDecision[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT run_id, node_id, kind, detail, created_at
+         FROM decisions WHERE run_id = ? ORDER BY id ASC`,
+      )
+      .all(runId);
+    return rows.map((row) => ({
+      runId: requireText(row["run_id"], "run_id"),
+      nodeId: optionalText(row["node_id"], "node_id"),
+      kind: requireText(row["kind"], "kind"),
+      detail: requireJson<Record<string, unknown>>(row["detail"], "detail"),
+      createdAt: requireText(row["created_at"], "created_at"),
+    }));
   }
 
   /** 释放库句柄（StoragePort 之外的生命周期辅助，测试与组合根关闭时使用） */

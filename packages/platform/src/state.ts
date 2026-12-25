@@ -66,7 +66,8 @@ export const NODE_TRANSITIONS: Readonly<Record<NodeStatus, readonly NodeStatus[]
   running: ["succeeded", "failed", "unknown", "skipped", "pending"],
   failed: ["pending", "running"],
   succeeded: [],
-  unknown: [],
+  /** unknown(cancelled) 可在 resume 时重置为 pending 重跑（其余 unknown 终态由 resume 逻辑保持不动） */
+  unknown: ["pending"],
   skipped: [],
 };
 
@@ -136,7 +137,7 @@ export class StateManager {
     return manager;
   }
 
-  /** 恢复：装载快照 + facts/annotations（decisions 契约无 listDecisions，见报告缺口说明） */
+  /** 恢复：装载快照 + facts/annotations/decisions（完整还原历史决策与数据） */
   static async resume(args: ResumeStateArgs): Promise<StateManager> {
     const snap = await args.storage.loadRun(args.runId);
     if (snap === undefined) {
@@ -145,6 +146,7 @@ export class StateManager {
     const manager = new StateManager(snap, args.storage, args.clock);
     manager.facts.push(...(await args.storage.listFacts(args.runId)));
     manager.annotations.push(...(await args.storage.listAnnotations(args.runId)));
+    manager.decisions.push(...(await args.storage.listDecisions(args.runId)));
     return manager;
   }
 
@@ -226,6 +228,12 @@ export class StateManager {
       this.snapshot.usedModels = [...used, modelId];
       this.lastSave = this.persist();
     }
+  }
+
+  /** 记录各预算维度剩余量（每次扣减后调用，resume 据此续算而非重置满额） */
+  setBudgetRemaining(remaining: import("@agent-platform/contracts").BudgetSnapshot): void {
+    this.snapshot.budgetRemaining = { ...remaining };
+    this.lastSave = this.persist();
   }
 
   async recordFacts(rows: PersistedFact[]): Promise<void> {

@@ -11,7 +11,8 @@
  *   - 未配置 maxCapabilityInvocations 时额度无限，canAfford 恒为 true；
  *   - charge 裁剪到 0（不抛错；预算前置检查由 WorkflowRuntime 在 canAfford 处完成）；
  *   - 未设上限的维度 charge 为空操作，且不出现在 snapshot 里（契约约定）；
- *   - model_calls 在 WorkflowBudget 契约中没有上限字段（契约缺口），V1 记为不设限维度。
+ *   - model_calls 由 WorkflowBudget.maxModelCalls 配置上限；
+ *   - resume 时传入上次快照的 budgetRemaining 续算，而不是从满额重新开始。
  */
 import type {
   BudgetHandle,
@@ -23,12 +24,21 @@ import type {
 export class DefaultBudgetHandle implements BudgetHandle {
   private readonly remaining = new Map<BudgetKind, number>();
 
-  constructor(budget?: WorkflowBudget) {
+  constructor(budget?: WorkflowBudget, restored?: BudgetSnapshot) {
+    if (restored !== undefined) {
+      for (const [kind, left] of Object.entries(restored)) {
+        if (typeof left === "number") this.remaining.set(kind as BudgetKind, left);
+      }
+      return;
+    }
     if (budget?.maxCapabilityInvocations !== undefined) {
       this.remaining.set("capability_invocations", budget.maxCapabilityInvocations);
     }
     if (budget?.maxModelTokens !== undefined) {
       this.remaining.set("model_tokens", budget.maxModelTokens);
+    }
+    if (budget?.maxModelCalls !== undefined) {
+      this.remaining.set("model_calls", budget.maxModelCalls);
     }
     if (budget?.maxSupplementRounds !== undefined) {
       this.remaining.set("supplement_rounds", budget.maxSupplementRounds);

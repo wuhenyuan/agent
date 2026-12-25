@@ -56,7 +56,7 @@ export function globToRegExp(pattern: string): RegExp {
 
 /** 转义 regex 元字符（整串安全，可处理多字符） */
 function escapeRegexAll(text: string): string {
-  return text.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(/[.+?^${}()|[\]\\*]/g, "\\$&");
 }
 
 export function globMatches(pattern: string, value: string): boolean {
@@ -67,6 +67,13 @@ function subjectShape(subject: PolicySubject): { kind: string; pattern: string }
   if ("capability" in subject) return { kind: "capability", pattern: subject.capability };
   if ("tool" in subject) return { kind: "tool", pattern: subject.tool };
   return { kind: "planAction", pattern: subject.planAction };
+}
+
+/** 未声明 points 时的默认适用评估点（fail-closed：capability 规则不含 fs.open） */
+function defaultPointsFor(subject: PolicySubject): readonly PolicyEvaluationPoint[] {
+  if ("capability" in subject) return ["capability.dispatch"];
+  if ("planAction" in subject) return ["plan.step"];
+  return ["model.call", "tool.call"];
 }
 
 function subjectsMatch(ruleSubject: PolicySubject, requestSubject: PolicySubject): boolean {
@@ -104,6 +111,8 @@ export class PolicyEngineImpl implements PolicyEngine {
     const rules = this.set.rules ?? [];
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i] as PolicyRule;
+      const points = rule.points ?? defaultPointsFor(rule.subject);
+      if (!points.includes(point)) continue;
       if (subjectsMatch(rule.subject, request.subject) && conditionsMatch(rule.conditions, request)) {
         return {
           effect: rule.effect,

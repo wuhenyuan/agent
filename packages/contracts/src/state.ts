@@ -3,6 +3,7 @@
  * 纪律：facts（能力产出）不可变；annotations（LLM 产出）可再生成、可缺失；
  * decisions（Workflow/Policy 决定）不可变。LLM 对 facts 没有写通道。
  */
+import type { BudgetSnapshot } from "./budget.js";
 import type { CapabilityError } from "./capability.js";
 
 export type RunStatus =
@@ -49,6 +50,8 @@ export interface RunSnapshot {
   outputs: Record<string, unknown>;
   /** 本 run 用过的模型 id（观测/审计） */
   usedModels?: string[];
+  /** 各预算维度剩余量（resume 恢复后继续扣减，防止恢复绕过预算上限） */
+  budgetRemaining?: BudgetSnapshot;
 }
 
 export interface RunSummary {

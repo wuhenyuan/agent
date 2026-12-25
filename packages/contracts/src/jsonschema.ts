@@ -146,7 +146,7 @@ export function validateJsonSchema(
     const props = asObject(s.properties);
     if (Array.isArray(s.required)) {
       for (const req of s.required as unknown[]) {
-        if (typeof req === "string" && !(req in obj)) {
+        if (typeof req === "string" && !Object.hasOwn(obj, req)) {
           issues.push({
             path: joinKey(path, req),
             message: `missing required property "${req}"`,
@@ -156,11 +156,11 @@ export function validateJsonSchema(
     }
     if (props !== undefined) {
       for (const [k, sub] of Object.entries(props)) {
-        if (k in obj) issues.push(...validateJsonSchema(sub, obj[k], joinKey(path, k)));
+        if (Object.hasOwn(obj, k)) issues.push(...validateJsonSchema(sub, obj[k], joinKey(path, k)));
       }
       if (s.additionalProperties === false) {
         for (const k of Object.keys(obj)) {
-          if (!(k in props)) {
+          if (!Object.hasOwn(props, k)) {
             issues.push({
               path: joinKey(path, k),
               message: `unexpected additional property "${k}" (additionalProperties: false)`,

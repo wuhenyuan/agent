@@ -72,4 +72,8 @@ export class InMemoryStoragePort implements StoragePort {
   async listAnnotations(runId: string): Promise<PersistedAnnotation[]> {
     return this.annotationRows.filter((r) => r.runId === runId);
   }
+
+  async listDecisions(runId: string): Promise<PersistedDecision[]> {
+    return this.decisionRows.filter((r) => r.runId === runId);
+  }
 }
